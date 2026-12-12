@@ -1,3 +1,8 @@
 *.yaml
+*.yml
+VPN-check-*.txt
+server.txt
+links.txt
+*.zip
 *.old
 __pycache__/

@@ -115,6 +115,9 @@ probe_dest() {  # TLS 1.3 + HTTP/2 + сертификат ECDSA
 # ============================================================================
 step 1/8 "Проверка сервера"
 [ "$(id -u)" = 0 ] || die "Нужны права root: зайди как root или выполни через sudo."
+if [ -n "$RESET" ] && [ -d /etc/svoy-vpn/v2/current ]; then
+  die "Перед сбросом всех ключей отключи дополнительные входы командой vpn extra off."
+fi
 [ -r /etc/os-release ] && . /etc/os-release
 case "${ID:-}" in
   ubuntu|debian) ok "${PRETTY_NAME:-$ID}" ;;

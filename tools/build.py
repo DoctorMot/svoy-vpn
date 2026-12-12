@@ -21,3 +21,9 @@ assert not re.search(r"@[A-Z_]+@", t), "остались незаполненн�
 t = t.replace("\r\n", "\n").replace("\n", "\r\n")          # Windows: CRLF
 (root / "install.ps1").write_bytes(b"\xef\xbb\xbf" + t.encode("utf-8"))  # UTF-8 с BOM — иначе PowerShell 5.1 ломает кириллицу
 print(f"install.ps1 собран: v{version}")
+
+v2 = (root / "tools/upgrade.ps1.in").read_text(encoding="utf-8").replace("@VERSION@", version)
+for file in ("vpn", "transports.py", "profiles.py", "upgrade.py"):
+    v2 = v2.replace("@SHA_" + file + "@", blob(file)[1])
+assert "@SHA_" not in v2
+(root / "upgrade.ps1").write_bytes(b"\xef\xbb\xbf" + v2.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))

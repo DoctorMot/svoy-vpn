@@ -7,7 +7,8 @@ set -uo pipefail
 # перезапускается), команда всё равно доработает до конца: проверка и откат не пропадут.
 trap '' HUP
 
-VPN_VERSION=1.3.0   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
+VPN_VERSION=2.0.0   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
+EXTRA=/usr/local/lib/svoy-vpn-v2/upgrade.py
 CFG="${VPN_CONFIG:-/usr/local/etc/xray/config.json}"
 OUT="${VPN_OUT:-/root/vpn-keys}"
 BRIDGES="${VPN_BRIDGES:-/etc/svoy-vpn/bridges}"   # мосты через Россию: строки «IP ПОРТ»
@@ -398,6 +399,10 @@ print(len(s))
 PY
 )
   [ "$left" -ge 1 ] || die "это последний ключ — без него к серверу не подключится никто. Сначала выпустите другой: vpn add ИМЯ"
+  check_name "$name"
+  if [ -d /etc/svoy-vpn/v2/current ]; then
+    python3 -IB "$EXTRA" revoke "$name" || die "Не удалось отозвать дополнительные входы. Удаление остановлено."
+  fi
   backup
   python3 - "$CFG" "$name" <<'PY'
 import json, sys
@@ -410,6 +415,10 @@ json.dump(c, open(p, "w"), indent=2)
 PY
   apply
   rm -f "$OUT/$name.png" "$OUT/$name.yaml"
+  if [ -d "$OUT/v2-$name" ] && [ ! -L "$OUT/v2-$name" ]; then
+    rm -f -- "$OUT/v2-$name/"*.yaml "$OUT/v2-$name/links.txt"
+    rmdir "$OUT/v2-$name" 2>/dev/null || true
+  fi
   for p in $(params | sed -n 4p); do rm -f "$OUT/$name-$p.png"; done
   rm -f "$OUT/$name-bridge-"*.png "$OUT/$name-grpc"*.png
   grn "Ключ «$name» отозван. Устройство с ним больше не подключится."
@@ -506,6 +515,9 @@ json.dump(c, open(p, "w"), indent=2)
 PY
   apply
   grn "Готово: сайт-прикрытие теперь $d."
+  if [ -d /etc/svoy-vpn/v2/current ]; then
+    red "Для обновления XHTTP повтори пункт 1 в start.cmd. Остальным пользователям скачай свежий комплект через пункт 2."
+  fi
   echo
   red "ВАЖНО: старые ссылки и профили больше не подключатся — в них прежнее имя сайта."
   echo "Обнови все устройства (сами ключи те же, меняется только ссылка):"
@@ -919,6 +931,13 @@ vpn — ключи для твоего VLESS-сервера
   vpn grpc off          выключить
   vpn qr ИМЯ grpc       QR ссылки gRPC (через мост: vpn qr ИМЯ grpc IP_МОСТА)
 
+Дополнительные входы 2.0 (первый запуск через start.cmd):
+  vpn extra status         состояние отдельных служб
+  vpn extra install ИМЯ    подключить дополнительный ключ к установленным службам
+  vpn extra profile ИМЯ    сохранить комплект профилей в /root/vpn-keys/v2-ИМЯ
+  vpn extra revoke ИМЯ     отозвать только дополнительные входы ключа
+  vpn extra off            отключить дополнительные службы для всех и удалить их ключи
+
   vpn version           версия «Свой VPN» на этом сервере
 
 Имена — латиницей: phone, phone-mama, laptop, ipad…
@@ -927,6 +946,13 @@ EOF
 }
 
 case "${1:-help}" in
+  extra)
+    [ -f "$EXTRA" ] || die "Для дополнительных входов запусти start.cmd на Windows."
+    case "${2:-status}" in
+      install|profile) python3 -IB "$EXTRA" "$2" "${3:-}" "$(server_ip)" ;;
+      status|off|revoke) python3 -IB "$EXTRA" "${2:-status}" "${3:-}" ;;
+      *) die "Команды дополнительных входов — vpn help" ;;
+    esac ;;
   status) cmd_status ;;
   list|ls) cmd_list ;;
   add) cmd_add "${2:-}" ;;

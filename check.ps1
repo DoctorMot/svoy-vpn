@@ -2,7 +2,7 @@
 # Отдельное ядро Mihomo получает только узлы из профиля через stdin. Каждый
 # локальный прокси закреплён за одним узлом, без TUN и системного прокси.
 param([string]$ProfilePath, [string]$CorePath, [switch]$OfferServerCheck,
-      [ValidateRange(1,65535)][int]$SshPort = 22)
+      [ValidateRange(1,65535)][int]$SshPort = 22, [ref]$Suggested)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
@@ -29,19 +29,140 @@ function Find-Mihomo {
     return Select-LocalFile 'Выбери verge-mihomo.exe в папке установленного Clash Verge' 'Mihomo|verge-mihomo.exe;verge-mihomo-alpha.exe;mihomo.exe'
 }
 
+function Read-InlineProxy([string]$Json) {
+    # В профиле 2.0 дополнительные узлы — однострочные JSON-объекты в списке YAML.
+    # Не передаём ядру произвольные опции, имена, пути, провайдеры и правила.
+    $record = $Json | ConvertFrom-Json
+    if ($record -isnot [PSCustomObject]) { throw 'JSON' }
+    $fields = @{}
+    $nested = @{
+        'reality-opts' = @('public-key','short-id','support-x25519mlkem768')
+        'grpc-opts' = @('grpc-service-name')
+        'xhttp-opts' = @('path','mode')
+    }
+    foreach ($field in $record.PSObject.Properties) {
+        $key = $field.Name
+        $value = $field.Value
+        if ($nested.ContainsKey($key)) {
+            if ($value -isnot [PSCustomObject]) { throw 'options' }
+            foreach ($part in $value.PSObject.Properties) {
+                if ($part.Name -cnotin $nested[$key] -or
+                    ($part.Value -isnot [string] -and $part.Value -isnot [bool])) { throw 'options' }
+                $fields[$part.Name] = [string]$part.Value
+            }
+        } elseif ($key -eq 'alpn') {
+            if ($value -isnot [array] -or $value.Count -ne 1 -or $value[0] -cne 'h3') { throw 'ALPN' }
+            $fields.alpn = 'h3'
+        } elseif ($key -cin 'type','name','server','network','servername','sni','client-fingerprint','fingerprint','uuid','password','flow','cipher') {
+            if ($value -isnot [string]) { throw 'string' }
+            $fields[$key] = $value
+        } elseif ($key -eq 'port' -and ($value -is [int] -or $value -is [long])) {
+            $fields.port = [string]$value
+        } elseif ($key -cin 'tls','udp' -and $value -is [bool]) {
+            $fields[$key] = [string]$value
+        } else { throw 'field' }
+    }
+    return $fields
+}
+
+function Convert-ProjectNode($Item, [int]$Number) {
+    if ($Item.server -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not ($Item.server -as [ipaddress]) -or
+        ([ipaddress]$Item.server).ToString() -ne $Item.server -or
+        $Item.port -notmatch '^\d{1,5}$' -or [int]$Item.port -lt 1 -or [int]$Item.port -gt 65535) { throw 'address' }
+    $port = [int]$Item.port
+    $node = @{ name = "node-$Number"; type = $Item.type; server = $Item.server; port = $port }
+    $bridge = $Item.name -like 'BRIDGE-*'
+    $hostname = '^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z][a-z0-9-]{0,62}$'
+    if ($Item.type -ceq 'vless') {
+        if ($Item.tls -ne 'true' -or -not ($Item.uuid -as [guid]) -or
+            $Item['public-key'] -notmatch '^[a-zA-Z0-9_-]{43}$' -or
+            $Item.servername -notmatch $hostname -or $Item['client-fingerprint'] -cne 'chrome' -or
+            -not $Item.ContainsKey('short-id') -or $Item['short-id'] -notmatch '^(?:[0-9a-f]{2}){0,8}$') { throw 'REALITY' }
+        $node.uuid = $Item.uuid
+        $node.network = $Item.network
+        $node.tls = $true
+        $node.udp = $true
+        $node.servername = $Item.servername
+        $node['client-fingerprint'] = 'chrome'
+        $node['reality-opts'] = @{ 'public-key' = $Item['public-key']; 'short-id' = $Item['short-id'] }
+        if ($Item.ContainsKey('support-x25519mlkem768')) {
+            if ($Item['support-x25519mlkem768'] -notin 'true','false') { throw 'ML-KEM' }
+            $node['reality-opts']['support-x25519mlkem768'] = $Item['support-x25519mlkem768'] -eq 'true'
+        }
+        switch -CaseSensitive ($Item.network) {
+            'grpc' {
+                if ($Item['grpc-service-name'] -notmatch '^[a-z0-9._/-]{1,128}$') { throw 'gRPC' }
+                $node['grpc-opts'] = @{ 'grpc-service-name' = $Item['grpc-service-name'] }
+                $label = "GRPC-$port"
+            }
+            'xhttp' {
+                if ($Item.mode -cne 'stream-one' -or $Item.path -notmatch '^/[a-z0-9_-]{1,128}/$') { throw 'XHTTP' }
+                $node['xhttp-opts'] = @{ path = $Item.path; mode = 'stream-one' }
+                $label = "XHTTP-$port"
+            }
+            'tcp' {
+                if ($Item.flow -cne 'xtls-rprx-vision') { throw 'flow' }
+                $node.flow = $Item.flow
+                $label = "VLESS-$port"
+                if ($Item.name -ceq "VLESS-$port-MLKEM") {
+                    if (-not $node['reality-opts']['support-x25519mlkem768']) { throw 'ML-KEM' }
+                    $label += '-MLKEM'
+                }
+            }
+            default { throw 'network' }
+        }
+    } elseif ($Item.type -cin 'hysteria2','tuic','anytls') {
+        if ($Item.sni -notmatch $hostname -or $Item.fingerprint -notmatch '^[0-9a-f]{64}$' -or
+            $Item.password -notmatch '^[a-zA-Z0-9_+/=-]{12,256}$') { throw 'TLS' }
+        $names = @{ hysteria2 = 'HY2'; tuic = 'TUIC'; anytls = 'ANYTLS' }
+        $label = "$($names[$Item.type])-$port"
+        $node.sni = $Item.sni
+        $node.fingerprint = $Item.fingerprint
+        $node.password = $Item.password
+        $node.udp = $Item.udp -eq 'true'
+        if ($Item.type -in 'hysteria2','tuic') {
+            if ($Item.alpn -cne 'h3') { throw 'QUIC' }
+            $node.alpn = @('h3')
+        }
+        if ($Item.type -eq 'tuic') {
+            if (-not ($Item.uuid -as [guid])) { throw 'TUIC' }
+            $node.uuid = $Item.uuid
+        }
+    } elseif ($Item.type -ceq 'ss') {
+        if ($Item.cipher -cne '2022-blake3-aes-128-gcm' -or
+            $Item.password -cnotmatch '^[A-Za-z0-9+/]{22}==:[A-Za-z0-9+/]{22}==$') { throw 'SS' }
+        $node.cipher = $Item.cipher
+        $node.password = $Item.password
+        $node.udp = $false
+        $label = "SS-$port"
+    } else { throw 'type' }
+    if ($bridge) { $label = "Мост №$Number / $label" }
+    [pscustomobject]@{
+        Label = $label; Bridge = $bridge; Proxy = $node; LocalPort = 0; Group = $false
+        Quic = $Item.type -in 'hysteria2','tuic'
+    }
+}
+
 function Read-ProjectNodes([string]$Path) {
-    # Читаем только формат, который создаёт vpn yaml. Настройки, правила и
-    # команды из исходного YAML не выполняются и не передаются новому ядру.
+    if ((Get-Item -LiteralPath $Path).Length -gt 1048576) { throw 'Файл больше 1 МБ. Выбери исходный YAML «Свой VPN».' }
     $inNodes = $false
     $entries = @()
+    $item = $null
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($line -match '^proxies:\s*$') { $inNodes = $true; continue }
         if (-not $inNodes) { continue }
         if ($line -match '^[^\s#]') { break }
-        if ($line -match '^  - name:\s*(\S+)\s*$') {
+        if ($line -match '^  - (\{.*\})\s*$') {
+            # Ошибки ConvertFrom-Json могут содержать исходную строку с паролем.
+            try { $entries += Read-InlineProxy $Matches[1] }
+            catch { throw "Не удалось прочитать узел №$($entries.Count+1). Выбери исходный YAML «Свой VPN»." }
+            $item = $null
+        } elseif ($line -match '^  - name:\s*(\S+)\s*$') {
             $item = @{ name = $Matches[1] }
             $entries += $item
-        } elseif ($entries.Count -and $line -match '^    (?:  )?([a-z-]+):\s*"?([a-zA-Z0-9._/-]*)"?\s*$') {
+        } elseif ($line -match '^\s*-\s') {
+            throw 'Выбери исходный YAML «Свой VPN».'
+        } elseif ($item -and $line -match '^    (?:  )?([a-z0-9-]+):\s*"?([a-zA-Z0-9._/-]*)"?\s*$') {
             $item[$Matches[1]] = $Matches[2]
         }
     }
@@ -49,31 +170,8 @@ function Read-ProjectNodes([string]$Path) {
     $number = 0
     foreach ($item in $entries) {
         $number++
-        if ($item.type -ne 'vless' -or $item.network -notin 'tcp','grpc' -or $item.tls -ne 'true' -or
-            $item.server -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not ($item.server -as [ipaddress]) -or
-            $item.port -notmatch '^\d{1,5}$' -or [int]$item.port -lt 1 -or [int]$item.port -gt 65535 -or
-            -not ($item.uuid -as [guid]) -or -not $item['public-key'] -or
-            $item.servername -notmatch '^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z][a-z0-9-]{0,62}$' -or
-            -not $item.ContainsKey('short-id') -or -not $item['client-fingerprint']) {
-            throw "Узел №$number не соответствует формату «Свой VPN». Выбери исходный файл vpn yaml."
-        }
-        $node = @{
-            name = "node-$number"; type = 'vless'; server = $item.server; port = [int]$item.port
-            uuid = $item.uuid; network = $item.network; tls = $true; servername = $item.servername
-            'client-fingerprint' = $item['client-fingerprint']
-            'reality-opts' = @{ 'public-key' = $item['public-key']; 'short-id' = $item['short-id'] }
-        }
-        if ($item.network -eq 'grpc') {
-            if (-not $item['grpc-service-name']) { throw 'В узле gRPC отсутствует имя сервиса.' }
-            $node['grpc-opts'] = @{ 'grpc-service-name' = $item['grpc-service-name'] }
-            $label = "GRPC-$($item.port)"
-        } else {
-            $node.flow = $item.flow
-            $label = "VLESS-$($item.port)"
-        }
-        $bridge = $item.name -like 'BRIDGE-*'
-        if ($bridge) { $label = "Мост №$number / $label" }
-        [pscustomobject]@{ Label = $label; Bridge = $bridge; Proxy = $node; LocalPort = 0; Group = $false }
+        try { Convert-ProjectNode $item $number }
+        catch { throw "Узел №$number не соответствует формату «Свой VPN». Выбери исходный файл vpn yaml." }
     }
 }
 
@@ -192,7 +290,7 @@ function Get-CoreResult([string[]]$Lines) {
             'connection reset|forcibly closed' { 'reset'; break }
             'connection refused|actively refused' { 'refused'; break }
             'authentication failed|validation criteria|reality verification' { 'auth'; break }
-            'x509|certificate' { 'certificate'; break }
+            'x509|certificate|fingerprint mismatch' { 'certificate'; break }
             'no such host|dns resolve' { 'DNS'; break }
             'unreachable|no route to host' { 'unreachable'; break }
             '\bEOF\b' { 'EOF'; break }
@@ -226,7 +324,7 @@ function Write-Details([string]$Logs, $Requests) {
 }
 
 function Invoke-Checks($Tests, [string]$Server) {
-    $rounds = 3
+    $rounds = if ($nodes.Count -gt 2) { 2 } else { 3 }
     $urls = [ordered]@{ipify='https://api.ipify.org'; gstatic='https://www.gstatic.com/generate_204'}
     foreach ($site in $urls.Keys) {
         $test = Test-WebRequest $urls[$site] 0 $Server
@@ -234,6 +332,9 @@ function Invoke-Checks($Tests, [string]$Server) {
         if ($test.Result -eq 'VPN-IP') { Write-Result 'Уже виден IP сервера. Проверь, выключены ли другие VPN и TUN.' }
     }
     if ($nodes.Count -eq 1 -and $auto) { Write-Result 'В AUTO только один узел. Сменить маршрут внутри группы нельзя.' }
+    if (@($nodes | Where-Object { $_.Quic }).Count) {
+        Write-Result 'HY2 и TUIC используют QUIC по UDP. Проверяем HTTPS через туннель без пробного подключения TCP к их портам.'
+    }
     $stats = @{}
     foreach ($node in $Tests) {
         $stats[$node.LocalPort] = @{ TCP=0; ipify=0; gstatic=0 }
@@ -246,12 +347,12 @@ function Invoke-Checks($Tests, [string]$Server) {
             if ($core.HasExited) { throw 'Ядро Mihomo остановилось до завершения проверки.' }
             $score = $stats[$node.LocalPort]
             $prefix = "$round/$rounds $($node.Label)"
-            if (-not $node.Group) {
+            if (-not $node.Group -and -not $node.Quic) {
                 $timer = [Diagnostics.Stopwatch]::StartNew()
                 $tcp = Test-Socket $node.Proxy.server $node.Proxy.port 4000
                 Write-Result "  $prefix TCP=$tcp ($($timer.ElapsedMilliseconds) мс)"
                 if ($tcp -eq 'OK') { $score.TCP++ }
-                if ($round -eq 1 -and $tcp -eq 'OK') {
+                if ($round -eq 1 -and $tcp -eq 'OK' -and $node.Proxy.type -eq 'vless') {
                     $probe = Test-WebRequest "https://$($node.Proxy.servername)/" 0 $Server $node.Proxy
                     Write-Result "  Обычный HTTPS на порту узла с SNI из YAML=$($probe.Result) | $($probe.Meta)"
                 }
@@ -268,21 +369,32 @@ function Invoke-Checks($Tests, [string]$Server) {
     }
     Write-Result ''
     Write-Result 'Итоги'
+    $working = @()
     foreach ($node in $Tests) {
         $score = $stats[$node.LocalPort]
-        $tcpSummary = if ($node.Group) { '' } else { "TCP $($score.TCP)/$rounds, " }
-        Write-Result "$($node.Label) | $($tcpSummary)ожидаемый IP $($score.ipify)/$rounds, HTTPS 204 $($score.gstatic)/$rounds."
+        $transport = if ($node.Group) { '' } elseif ($node.Quic) { 'QUIC/UDP, ' } else { "TCP $($score.TCP)/$rounds, " }
+        Write-Result "$($node.Label) | $($transport)ожидаемый IP $($score.ipify)/$rounds, HTTPS 204 $($score.gstatic)/$rounds."
         if ($score.ipify -eq $rounds -and $score.gstatic -eq $rounds) {
             Write-Result '  Оба сайта ответили во всех попытках.'
+            if (-not $node.Group) { $working += $node.Label }
         } elseif (($score.ipify -gt 0 -and $score.ipify -lt $rounds) -or ($score.gstatic -gt 0 -and $score.gstatic -lt $rounds)) {
             Write-Result '  Результат менялся между попытками.'
         } elseif ($score.ipify -eq 0 -and $score.gstatic -eq 0) {
             if ($node.Group) { Write-Result '  Группа AUTO не прошла проверку.' }
+            elseif ($node.Quic) { Write-Result '  Нет подтверждённого ответа через QUIC. Доступность UDP отдельно не проверялась.' }
             elseif ($score.TCP) { Write-Result '  TCP открывался, но подтвердить работу туннеля не удалось.' }
             else { Write-Result '  Нет TCP-соединения с портом узла.' }
         } else {
             Write-Result '  Проверки расходятся. Один сайт может быть недоступен или у сервера другой адрес выхода.'
         }
+    }
+    if ($working.Count) {
+        if ($null -ne $Suggested) {
+            $Suggested.Value = $working | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
+        }
+        Write-Result "Обе проверки прошли во всех раундах у следующих узлов: $($working -join ', ')."
+    } else {
+        Write-Result 'Ни один отдельный узел не прошёл обе проверки во всех раундах.'
     }
 }
 
@@ -392,17 +504,20 @@ $started = $false
 $work = $null
 try {
     Write-Host 'Свой VPN. Проверка соединения с компьютера' -ForegroundColor Cyan
-    Write-Host 'Закрой Clash Verge через трей и выключи другие VPN. Выбери YAML своего сервера.'
-    Write-Host 'Тестовые сайты: api.ipify.org, www.gstatic.com, cp.cloudflare.com. Проверим также обычный HTTPS на порту узла с именем из профиля.'
+    if (-not $ProfilePath) { Write-Host 'Закрой Clash Verge через трей и выключи другие VPN. Выбери YAML своего сервера.' }
+    Write-Host 'Тестовые сайты: api.ipify.org, www.gstatic.com, cp.cloudflare.com. На входах REALITY также проверим обычный HTTPS с именем из профиля.'
     if (-not $ProfilePath) { $ProfilePath = Select-LocalFile 'Профиль «Свой VPN»' 'Профиль Clash|*.yaml;*.yml' }
     $ProfilePath = (Resolve-Path -LiteralPath $ProfilePath).Path
     $nodes = @(Read-ProjectNodes $ProfilePath)
     $direct = @($nodes | Where-Object { -not $_.Bridge })
-    if (-not $direct.Count) { throw 'В профиле нет прямого узла.' }
-    $server = $direct[0].Proxy.server
     $expectedFile = Join-Path $PSScriptRoot 'server.txt'
-    if (@($direct | Where-Object { $_.Proxy.server -ne $server }).Count -or
-        ((Test-Path -LiteralPath $expectedFile) -and [IO.File]::ReadAllText($expectedFile).Trim() -ne $server)) {
+    if (Test-Path -LiteralPath $expectedFile) {
+        $server = [IO.File]::ReadAllText($expectedFile).Trim()
+        if (-not ($server -as [ipaddress])) { throw 'Не удалось прочитать адрес из server.txt.' }
+    } elseif ($direct.Count) {
+        $server = $direct[0].Proxy.server
+    } else { throw 'В профиле только мост. Выбери общий YAML или укажи IPv4 сервера выхода в server.txt.' }
+    if (@($direct | Where-Object { $_.Proxy.server -ne $server }).Count) {
         throw 'Адрес в YAML отличается от ожидаемого. Выбери профиль нужного сервера.'
     }
     if (-not $CorePath) { $CorePath = Find-Mihomo }
@@ -437,7 +552,9 @@ try {
         if (-not $ready -or $core.HasExited) { throw 'Тестовое ядро не запустилось. Проверь версию Clash Verge и исходный YAML.' }
     }
     $report = Join-Path $PSScriptRoot ("VPN-check-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
-    Write-Result "Свой VPN 1.3.0 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
+    Write-Result "Свой VPN 2.0.0 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
+    $hybrid = @($nodes | Where-Object { $_.Proxy.type -eq 'vless' -and $_.Proxy['reality-opts']['support-x25519mlkem768'] })
+    if ($hybrid.Count) { Write-Result "Поддержка X25519MLKEM768 в профиле включена для узлов: $($hybrid.Label -join ', ')." }
     Write-Result 'Отдельное ядро Mihomo. Системный прокси и TUN для проверки не требуются.'
     $requests = New-Object 'System.Collections.Generic.List[object]'
     $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -446,11 +563,14 @@ try {
     if (-not $core.HasExited) { $core.Kill() }
     $core.WaitForExit()
     Write-Details ($output.Result + "`n" + $errors.Result) $requests
-    if ($OfferServerCheck) {
-        try { Invoke-ServerCheck $direct $start $stop }
+    $xrayNodes = @($direct | Where-Object { $_.Proxy.type -eq 'vless' -and $_.Proxy.network -in 'tcp','grpc' })
+    if ($OfferServerCheck -and $xrayNodes.Count) {
+        Write-Result 'Сверка по SSH доступна для прямых входов VLESS по TCP и gRPC. Остальные входы проверены только с этого ПК.'
+        try { Invoke-ServerCheck $xrayNodes $start $stop }
         catch { Write-Result 'Сверка с сервером недоступна. Проверки с ПК сохранены.' }
     }
-    Write-Host "Готово. Отчёт для отправки: $report" -ForegroundColor Green
+    Write-Host "Готово. Отправляй только отчёт $report" -ForegroundColor Green
+    Write-Host 'Профили YAML и файл links.txt содержат ключи доступа. Оставь их у себя.'
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
