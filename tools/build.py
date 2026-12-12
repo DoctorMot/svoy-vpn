@@ -23,6 +23,8 @@ t = t.replace("\r\n", "\n").replace("\n", "\r\n")          # Windows: CRLF
 print(f"install.ps1 собран: v{version}")
 
 v2 = (root / "tools/upgrade.ps1.in").read_text(encoding="utf-8").replace("@VERSION@", version)
+assert v2.count("@SESSION@") == 1
+v2 = v2.replace("@SESSION@", (root / "tools/session.ps1.in").read_text(encoding="utf-8").rstrip())
 for file in ("vpn", "transports.py", "profiles.py", "upgrade.py"):
     v2 = v2.replace("@SHA_" + file + "@", blob(file)[1])
 assert "@SHA_" not in v2

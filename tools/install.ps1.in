@@ -295,9 +295,17 @@ elseif (-not $Server) {
   Say '  1 — сервер за рубежом: установить, обновить до новой версии или починить'
   Say '  2 — мост через российский сервер (зарубежный сервер при этом тоже обновится)'
   Say '  3 — обновить только помощник и профиль существующего сервера, при желании включить gRPC'
-  $a = (Read-Host '  1, 2 или 3 [Enter — 1]').Trim()
+  Say '  4 — обновить все устройства, скачать профили или добавить устройство'
+  $a = (Read-Host '  1, 2, 3 или 4 [Enter — 1]').Trim()
   if ($a -eq '2') { $Mode = 'bridge' }
   elseif ($a -eq '3') { $Mode = 'refresh' }
+  elseif ($a -eq '4') {
+    if ($Reset) { Bad 'Сброс ключей недоступен в этом режиме.'; Pause-End; exit 1 }
+    if (-not (Test-Path -LiteralPath "$PSScriptRoot\upgrade.ps1")) { Bad 'Распакуй весь ZIP с GitHub.'; Pause-End; exit 1 }
+    & "$PSScriptRoot\upgrade.ps1" -Port $Port
+    Pause-End
+    return
+  }
   elseif ($a -and $a -ne '1') { Bad 'Неизвестный режим.'; Pause-End; exit 1 }
   Write-Host ''
 }

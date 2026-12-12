@@ -13,11 +13,13 @@ import re
 import secrets
 import shutil
 import signal
+import select
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
@@ -42,6 +44,8 @@ SERVICES = [SB, XH]
 PORTS = list(transports.PORTS.values()) + [(profiles.XPORT, "tcp")]
 MARKER = "svoy-vpn-v2"
 SOURCES = ("profiles.py", "transports.py", "upgrade.py")
+NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
+MAIN = "xray.service"
 
 
 class Problem(Exception):
@@ -190,28 +194,101 @@ def validate_install(need_space=True):
 
 
 def ids(config):
-    return {u["email"]: u["id"] for entry in config["inbounds"]
-            if entry.get("protocol") == "vless" and
-            entry.get("streamSettings", {}).get("network", "tcp") in ("tcp", "raw")
-            for u in entry["settings"]["clients"] if u.get("email")}
+    # All exports use the same UUID across the project's inbounds.
+    keys = {}
+    for entry in config["inbounds"]:
+        stream = entry.get("streamSettings", {})
+        if entry.get("protocol") != "vless" or stream.get("security") != "reality":
+            continue
+        if stream.get("network", "tcp") not in ("tcp", "raw"):
+            continue
+        for client in entry["settings"]["clients"]:
+            name = client.get("email")
+            if not name:
+                continue
+            if not NAME.fullmatch(name) or keys.setdefault(name, client["id"]) != client["id"]:
+                raise Problem("Проверь имена ключей и совпадение UUID на входах REALITY.")
+    for entry in config["inbounds"]:
+        if entry.get("protocol") != "vless":
+            continue
+        for client in entry["settings"]["clients"]:
+            name = client.get("email")
+            if name in keys and keys[name] != client["id"]:
+                raise Problem("На разных входах одному имени соответствуют разные UUID.")
+    if len({identity.casefold() for identity in keys.values()}) != len(keys):
+        raise Problem("Один UUID используется для нескольких устройств. Сначала раздели их ключи.")
+    return keys
+
+
+def choose(names):
+    """Exchange names and one numeric choice only. Called with the server lock held."""
+    options = sorted(names, key=lambda n: (n != "clash", n.casefold(), n))
+    if not options:
+        raise Problem("Нет подключённых ключей. Сначала выполни пункт 1 или добавь устройство.")
+    if len(options) == 1:
+        return options[0]
+    if sys.stdin.isatty():
+        for i, name in enumerate(options, 1):
+            tell(f"{i}  {name}")
+        tell("Введи номер устройства или 0 для отмены.")
+    else:
+        encoded = base64.b64encode(json.dumps(options).encode()).decode()
+        print("SV2_KEYS:" + encoded, flush=True)
+    if not select.select([sys.stdin], [], [], 180)[0]:
+        raise Problem("Время ожидания выбора истекло. Изменений нет.")
+    answer = sys.stdin.readline(12).strip()
+    if answer in ("", "0"):
+        raise SystemExit(0)
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", answer) or int(answer) > len(options):
+        raise Problem("Некорректный номер устройства.")
+    return options[int(answer) - 1]
+
+
+def add_device(config, name):
+    """Build the proposed base config in memory. Do not issue any existing user's key."""
+    inbounds = [i for i in config["inbounds"] if i.get("protocol") == "vless"]
+    used = {c.get("email") for i in inbounds for c in i["settings"]["clients"]}
+    if not name:
+        name = "device-" + secrets.token_hex(5)
+    if name in used:
+        raise Problem("Такой ключ уже есть. Выбери пункт 2 для скачивания или задай другое имя.")
+    identity = str(uuid.uuid4())
+    for item in inbounds:
+        network = item.get("streamSettings", {}).get("network", "tcp")
+        if network not in ("tcp", "raw", "grpc"):
+            raise Problem("В основном Xray обнаружен неподдерживаемый транспорт. Конфиг сохранён без изменений.")
+        flow = "" if network == "grpc" else "xtls-rprx-vision"
+        item["settings"]["clients"].append({"id": identity, "email": name, "flow": flow})
+    return name
+
+
+def revoked_ids():
+    # Remains after disabling the last extra member. Never re-enrol a revoked UUID on a bulk update.
+    file = STATE / "revoked.json"
+    if not file.exists():
+        return set()
+    data = json.loads(file.read_text())
+    if not isinstance(data, list) or not all(isinstance(v, str) for v in data):
+        raise Problem("Повреждён список отзывов. Проверь revoked.json.")
+    return set(data)
 
 
 def metadata():
     return json.loads((ACTIVE / "members.json").read_text()) if ACTIVE.exists() else {}
 
 
-def base_profile(user, ip, folder):
+def base_profile(user, ip, folder, base=None):
     # Use the original generator without overwriting any previous customer profile.
     helper = SOURCE / "vpn"
     if not helper.is_file():
         helper = HELPER
     old = OUTPUT / (user + ".yaml")
     opt = []
-    if old.is_file() and "vpn yaml " + user + " --all" in "\n".join(old.read_text().splitlines()[:2]):
+    if not base and old.is_file() and "vpn yaml " + user + " --all" in "\n".join(old.read_text().splitlines()[:2]):
         opt = ["--all"]
     tmp = Path(folder)
     proc = subprocess.run(["bash", str(helper), "yaml", user] + opt,
-                          env=dict(os.environ, VPN_OUT=str(tmp), VPN_IP=ip, VPN_CONFIG=str(BASE)),
+                          env=dict(os.environ, VPN_OUT=str(tmp), VPN_IP=ip, VPN_CONFIG=str(base or BASE)),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
     if proc.returncode:
         raise Problem("Не удалось собрать исходный профиль. Проверь имя ключа в vpn list.")
@@ -261,6 +338,9 @@ def put(src, dest, mode):
                 shutil.copyfileobj(source, f)
             f.flush()
             os.fsync(f.fileno())
+            if dest == BASE:
+                owner = BASE.stat()
+                os.fchown(f.fileno(), owner.st_uid, owner.st_gid)
             tmp.chmod(mode)
             tmp.replace(dest)
         finally:
@@ -268,7 +348,7 @@ def put(src, dest, mode):
                 tmp.unlink()
 
 
-def activate(folder, nextdir, xray, binary):
+def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, original=None):
     check_units()
     keep = set(re.findall(r"(?m)^\[\s*\d+\]\s+(\d+/\w+)\s.*# " + MARKER + r"\s*$", fw_status()))
     was_running = {s: active(s) for s in SERVICES}
@@ -280,11 +360,20 @@ def activate(folder, nextdir, xray, binary):
         changes[HELPER] = (SOURCE / "vpn", 0o755)
     if binary != LIB / "sing-box":
         changes[LIB / "sing-box"] = (binary, 0o755)
-    files = snapshot(list(changes) + [SYSTEM / s for s in SERVICES], folder)
+    if revoked is not None:
+        save(folder / "revoked.json", json.dumps(sorted(revoked)))
+        changes[STATE / "revoked.json"] = (folder / "revoked.json", 0o600)
+    if original is not None and BASE.read_bytes() != original:
+        raise Problem("Пока шла подготовка, настройки Xray изменились. Повтори запуск.")
+    targets = list(changes) + [SYSTEM / s for s in SERVICES]
+    if new_base:
+        targets.append(BASE)
+    files = snapshot(targets, folder)
     save(folder / "restore.json", json.dumps({str(dst): src.name if src.exists() else None
                                                for dst, src in files.items()}))
     previous = folder / "previous"
     staged = False
+    base_changed = False
     try:
         for dest, (src, mode) in changes.items():
             put(src, dest, mode)
@@ -302,6 +391,15 @@ def activate(folder, nextdir, xray, binary):
             if not active(svc):
                 raise Problem(f"{svc} не запустилась. Проверь занятость портов и журнал systemd.")
         firewall(True)
+        if new_base:
+            if BASE.read_bytes() != original:
+                raise Problem("Конфигурация Xray изменилась. Повтори создание устройства.")
+            put(new_base, BASE, BASE.stat().st_mode & 0o777)
+            base_changed = True
+            run("systemctl", "restart", MAIN, timeout=75)
+            time.sleep(2)
+            if not active(MAIN):
+                raise Problem("Не удалось запустить Xray с новым устройством.")
         if not all(active(s) for s in SERVICES):
             raise Problem("Один из сервисов остановился после запуска.")
     except BaseException:
@@ -334,6 +432,8 @@ def activate(folder, nextdir, xray, binary):
                 dest.unlink()
 
         for dest, copy in files.items():
+            if dest == BASE and not base_changed:
+                continue
             attempt(str(dest), restore, dest, copy)
         files_ok = len(failures) == file_errors
         if not files_ok:
@@ -342,6 +442,8 @@ def activate(folder, nextdir, xray, binary):
             folder.rename(recovery)
             tell(f"Сохранил резервную копию и restore.json в {recovery}.")
         attempt("daemon-reload", run, "systemctl", "daemon-reload")
+        if base_changed and str(BASE) not in failures:
+            attempt("restart " + MAIN, run, "systemctl", "restart", MAIN)
         if files_ok:
             for s in SERVICES:
                 if was_running[s]:
@@ -378,48 +480,91 @@ def generate(action, user, server):
             tell(f"{s} — " + ("работает" if active(s) else "выключена"))
         tell(f"Профилей с дополнительными входами — {len(metadata().get('ids', {}))}.")
         return {}
-    if action not in ("install", "profile", "revoke") or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", user):
-        raise Problem("Команда для сервера — vpn extra install|profile|revoke ИМЯ или vpn extra status|off.")
+    if action not in ("sync", "install", "new", "profile", "revoke") or (user and not NAME.fullmatch(user)):
+        raise Problem("Неверная команда или имя устройства. См. vpn help.")
+    if action == "revoke" and not user:
+        raise Problem("Нужно имя отзываемого ключа.")
     meta = metadata()
     previous = meta.get("ids", {})
     if action == "revoke" and user not in previous:
         return {}
-    if action == "revoke" and len(previous) == 1:
-        disable()
-        return {}
     if action != "revoke":
-        validate_install(need_space=action == "install")
-    config = json.loads(BASE.read_text())
+        validate_install(need_space=action != "profile")
+    original = BASE.read_bytes()
+    config = json.loads(original)
     keys = ids(config)
-    if user not in keys and action != "revoke":
-        raise Problem("Имя ключа не найдено. Для списка выполни vpn list на сервере.")
+    if not keys:
+        raise Problem("Не найден ни один именованный ключ VLESS с REALITY.")
     members = {n: uid for n, uid in previous.items() if keys.get(n) == uid}
-    if action == "profile" and user not in members:
-        raise Problem("Сначала подключи дополнительные входы для этого ключа.")
-    if action == "revoke":
+    excluded = revoked_ids()
+
+    def token(uid):
+        return hashlib.sha256(uid.casefold().encode()).hexdigest()
+
+    updated = set(excluded)
+    # In particular, do not export a revoked user if the last shutdown was interrupted.
+    members = {n: uid for n, uid in members.items() if token(uid) not in excluded}
+    if action == "sync":
+        members = {n: uid for n, uid in keys.items() if token(uid) not in excluded}
+        if not members:
+            raise Problem("Дополнительные входы отозваны у всех устройств. Верни доступ выбранному ключу через пункт 6.")
+        if not user:
+            user = "clash" if "clash" in members else choose(members)
+        if user not in members:
+            raise Problem("Ключ недоступен для общего обновления.")
+        tell(f"Обновляю дополнительные входы для {len(members)} устройств. На ПК верну комплект «{user}».")
+    elif action == "profile":
+        if not members:
+            raise Problem("Сначала подключи дополнительные входы через пункт 1.")
+        user = user or choose(members)
+        if user not in members:
+            raise Problem("Сначала подключи дополнительные входы для этого ключа.")
+    elif action == "revoke":
+        updated.add(token(previous[user]))
         members.pop(user, None)
         if not members:
+            check_units()
+            # Record the exclusion before shutdown, even if this is the last device.
+            save(STATE / "revoked.json", json.dumps(sorted(updated)))
             disable()
             return {}
+    elif action == "new":
+        user = add_device(config, user)
+        members[user] = ids(config)[user]
+        tell(f"Подготавливаю новый ключ «{user}».")
     else:
+        user = user or choose(keys)
+        if user not in keys:
+            raise Problem("Имя ключа не найдено. Для списка выполни vpn list на сервере.")
         members[user] = keys[user]
+        updated.discard(token(keys[user]))
+
     ip = str(ipaddress.IPv4Address(server or meta.get("server", "")))
     path = meta.get("path") or "/" + secrets.token_hex(12) + "/"
     xray = shutil.which("xray")
     if not xray or not re.fullmatch(r"/[A-Za-z0-9_/.-]+", xray):
         raise Problem("Не найден исполняемый файл Xray.")
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    LIB.mkdir(parents=True, exist_ok=True)
-    LIB.chmod(0o755)
+    if action != "profile":
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        LIB.mkdir(parents=True, exist_ok=True)
+        LIB.chmod(0o755)
     with tempfile.TemporaryDirectory(dir=STATE) as scratch:
         folder = Path(scratch)
-        template = base_profile(user, ip, folder) if action != "revoke" else ""
+        new_base = None
+        if action == "new":
+            new_base = folder / "base.json"
+            save(new_base, json.dumps(config, indent=2))
+            run(xray, "run", "-test", "-config", new_base)
+            template = base_profile(user, ip, folder, new_base)
+        else:
+            template = base_profile(user, ip, folder) if action != "revoke" else ""
         if action == "profile":
             installed = json.loads((ACTIVE / "xhttp.json").read_text())
             current = profiles.xhttp_config(config, members, path)
-            if installed["inbounds"] != current["inbounds"]:
+            if installed["inbounds"] != current["inbounds"] or BASE.read_bytes() != original:
                 raise Problem("Настройки REALITY или состав ключей изменились. Повтори пункт 1 для обновления XHTTP.")
             state = transports.load_state(ACTIVE)
+            tell(f"Скачиваю комплект «{user}».")
             return profiles.render(template, transports.nodes(state, user, ip), path)
         tell("Готовлю отдельные входы для существующего сервера.")
         binary = LIB / "sing-box"
@@ -432,8 +577,10 @@ def generate(action, user, server):
         save(nextdir / "members.json", json.dumps({"ids": members, "path": path, "server": ip,
                                                  "version": SB_VERSION}))
         files = profiles.render(template, transports.nodes(state, user, ip), path) if template else {}
-        activate(folder, nextdir, xray, binary)
-        tell("Сервисы дополнительных входов запущены. Доступность из внешней сети проверяется с ПК.")
+        activate(folder, nextdir, xray, binary, new_base=new_base, original=original,
+                 revoked=updated if updated != excluded else None)
+        if files:
+            tell(f"Готов комплект «{user}». Дополнительные входы доступны для {len(members)} устройств.")
         return files
 
 
@@ -443,7 +590,13 @@ def main(argv):
     os.umask(0o077)
     os.environ["LC_ALL"] = "C.UTF-8"
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    with open("/run/vpn-setup.lock", "a") as lock:
+    lockfile = "/run/vpn-setup.lock"
+    inherited = argv[:1] == ["--inherited-lock"]
+    if inherited:
+        if not os.path.samestat(os.fstat(8), os.stat(lockfile)):
+            raise Problem("Не удалось проверить блокировку настроек.")
+        argv = argv[1:]
+    with open(8 if inherited else lockfile, "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -456,6 +609,12 @@ def main(argv):
             payload = json.dumps(files, ensure_ascii=False).encode()
             print("SV2:" + base64.b64encode(payload).decode(), flush=True)
         elif files:
+            # The original generator includes the actual selected key in this private header.
+            header = files["ALL.yaml"].splitlines()[0]
+            match = re.search(r"ключ «([A-Za-z0-9_-]{1,32})»", header)
+            if match is None:
+                raise Problem("Не удалось определить имя устройства. Скачай комплект через пункт 2.")
+            user = match[1]
             folder = OUTPUT / ("v2-" + user)
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             for name, text in files.items():

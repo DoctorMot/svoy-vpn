@@ -31,6 +31,10 @@ USER = "lab"
 
 
 class Origin(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(2)
+        super().setup()
+
     def do_GET(self):
         self.send_response(204)
         self.end_headers()
@@ -40,6 +44,10 @@ class Origin(BaseHTTPRequestHandler):
 
 
 class HTTPSServer(ThreadingHTTPServer):
+    # Several REALITY inbounds open simultaneous connections at startup.
+    # The mock must accept all of them before waiting on any TLS handshake.
+    request_queue_size = 64
+
     def handle_error(self, *args):
         pass  # No connection details in the test report.
 
@@ -55,7 +63,7 @@ def serve(stack, host, crt, key):
     tls.load_cert_chain(crt, key)
     tls.set_alpn_protocols(["h2", "http/1.1"] if host == HOST else ["http/1.1"])
     server = stack.enter_context(HTTPSServer((host, 0), Origin))
-    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     stack.callback(server.shutdown)
@@ -110,6 +118,19 @@ def bundle(work, stack, xray, sing_box, mihomo):
     config = primary(xray, dest)
     upgrade.save(upgrade.BASE, json.dumps(config))
     path = "/" + secrets.token_hex(8) + "/"
+    # First issue the original device profile, then add another device using a
+    # separate config on disk. Both exports must work once the new services start.
+    original = work / "initial"
+    original.mkdir()
+    first = upgrade.prepare(original, config, upgrade.ids(config), path, sing_box, xray, listen=HOST)
+    template = upgrade.base_profile(USER, HOST, upgrade.OUTPUT)
+    saved = profiles.render(template, transports.nodes(first, USER, HOST), path)
+    upgrade.ACTIVE = original
+    device = upgrade.add_device(config, "")
+    staged_base = work / "next.json"
+    upgrade.save(staged_base, json.dumps(config))
+    run(xray, "run", "-test", "-config", staged_base)
+    issued = upgrade.base_profile(device, HOST, upgrade.OUTPUT, staged_base)
     stage = work / "staged"
     stage.mkdir()
     state = upgrade.prepare(stage, config, upgrade.ids(config), path, sing_box, xray, listen=HOST)
@@ -117,8 +138,11 @@ def bundle(work, stack, xray, sing_box, mihomo):
     # actual files rather than at the dynamic unit's credential directory.
     transport = stage / "transport.json"
     upgrade.save(transport, json.dumps(transports.make_config(state, stage, listen=HOST)))
-    template = upgrade.base_profile(USER, HOST, upgrade.OUTPUT)
-    files = profiles.render(template, transports.nodes(state, USER, HOST), path)
+    if saved != profiles.render(template, transports.nodes(state, USER, HOST), path):
+        raise ValueError("adding a device changed the original credentials")
+    old_profile = work / "existing.yaml"
+    upgrade.save(old_profile, saved["ALL.yaml"])
+    files = profiles.render(issued, transports.nodes(state, device, HOST), path)
     combined = work / "ALL.yaml"
     upgrade.save(combined, files["ALL.yaml"])
     nodes = yaml.safe_load(files["ALL.yaml"])["proxies"]
@@ -142,7 +166,7 @@ def bundle(work, stack, xray, sing_box, mihomo):
         run(mihomo, "-t", "-d", checked, "-f", single)
     print("8 standalone and 1 combined profile: syntax PASS", flush=True)
     procs = []
-    for args in ((xray, "run", "-config", upgrade.BASE),
+    for args in ((xray, "run", "-config", staged_base),
                  (xray, "run", "-config", stage / "xhttp.json"),
                  (sing_box, "run", "-c", transport)):
         proc = subprocess.Popen(args, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -151,6 +175,10 @@ def bundle(work, stack, xray, sing_box, mihomo):
     time.sleep(2)
     if any(p.poll() is not None for p in procs):
         raise RuntimeError("service startup")
+    print("Previous device, original profile", flush=True)
+    subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", old_profile, mihomo],
+                   check=True, timeout=150)
+    print("New device, automatic name", flush=True)
     return subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", combined, mihomo,
                            "--pins"], timeout=150).returncode
 
