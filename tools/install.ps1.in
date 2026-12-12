@@ -2,7 +2,7 @@
   «Свой VPN» — установщик для Windows.
 
   Ставит на твой сервер VLESS + REALITY (Xray), помощник vpn и защиту сервера,
-  а готовый профиль для Clash Verge кладёт на рабочий стол.
+  а готовый профиль для Clash Verge сохраняет в локальной папке пользователя.
   Второй режим — мост через российский сервер: он только пересылает зашифрованный
   трафик на зарубежный сервер, ключей у него нет, прочитать трафик он не может.
 
@@ -23,7 +23,7 @@
   с тем же адресом: ключи и выданные устройствам доступы сохраняются.
 
   Нужен только встроенный в Windows ssh. Node.js и сторонние пакеты не нужны.
-  Серверная часть (server\setup.sh, server\vpn, server\bridge.sh) вшита в этот файл
+  Серверная часть (server\setup.sh, server\vpn, server\bridge.sh, server\refresh.sh) вшита в этот файл
   целиком, проверить совпадение: install.ps1 -Verify
 #>
 param(
@@ -53,9 +53,11 @@ try { $Host.UI.RawUI.WindowTitle = 'Свой VPN — установка' } catch
 $SetupB64  = '@SETUP_B64@'
 $VpnB64    = '@VPN_B64@'
 $BridgeB64 = '@BRIDGE_B64@'
+$RefreshB64 = '@REFRESH_B64@'
 $SetupSha  = '@SETUP_SHA@'
 $VpnSha    = '@VPN_SHA@'
 $BridgeSha = '@BRIDGE_SHA@'
+$RefreshSha = '@REFRESH_SHA@'
 $Version   = '@VERSION@'
 
 function Say([string]$t)  { Write-Host "  $t" }
@@ -102,6 +104,12 @@ function Test-Ipv4([string]$s) {
   return $true
 }
 
+function Get-ProfileDir {
+  $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Svoy-VPN\Profiles\Base'
+  [void][IO.Directory]::CreateDirectory($dir)
+  return $dir
+}
+
 function Get-DesktopDir {
   $d = [Environment]::GetFolderPath('Desktop')
   if (-not $d -or -not (Test-Path $d)) { $d = Join-Path $HOME 'Desktop' }
@@ -109,10 +117,11 @@ function Get-DesktopDir {
   return $d
 }
 
-# IP сервера из профиля, который прошлый запуск положил на рабочий стол — чтобы при обновлении не искать письмо хостера
+# Сначала ищем локальный профиль. На рабочем столе его сохраняли прежние версии.
 function Get-ProfileServer {
   try {
-    $f = Join-Path (Get-DesktopDir) 'vpn-clash.yaml'
+    $f = Join-Path (Get-ProfileDir) 'vpn-clash.yaml'
+    if (-not (Test-Path -LiteralPath $f)) { $f = Join-Path (Get-DesktopDir) 'vpn-clash.yaml' }
     if (Test-Path $f) {
       $m = [regex]::Match([IO.File]::ReadAllText($f), '(?m)^\s*server:\s*([0-9.]+)\s*$')
       if ($m.Success -and (Test-Ipv4 $m.Groups[1].Value)) { return $m.Groups[1].Value }
@@ -123,7 +132,7 @@ function Get-ProfileServer {
 
 function Read-Address([string]$Prompt, [string]$Default) {
   $p = $Prompt
-  if ($Default) { $p = "$Prompt [Enter — $Default, из профиля на рабочем столе]" }
+  if ($Default) { $p = "$Prompt [Enter — $Default, из сохранённого профиля]" }
   $v = (Read-Host "  $p").Trim()
   if (-not $v -and $Default) { $v = $Default }
   return $v
@@ -138,7 +147,7 @@ function Test-Reachable([string]$HostName, [int]$SshPort, [string]$What) {
   switch ($r) {
     'dns'     { Warn "Адрес $HostName не найден — похоже на опечатку." }
     'refused' { Warn "Сервер отвечает, но порт $SshPort закрыт: он ещё запускается или SSH на другом порту (параметр -Port)." }
-    default   { Warn "До $HostName не доходят пакеты. Чаще всего это блокировка IP у провайдера — попроси хостера сменить IP."
+    default   { Warn "Подключиться к ${HostName}:$SshPort не удалось. Проверь IP, порт SSH и доступ из другой сети."
                 Dim  'Если сервер только что создан, подожди 5 минут и попробуй снова.' }
   }
   $a = (Read-Host '  Enter — попробовать снова или ввести другой адрес, «в» — выйти').Trim()
@@ -165,7 +174,7 @@ function New-Bundle([string]$Name, [string]$B64, [string]$Sha, [string]$EnvVars,
     $l += "echo `"$VpnSha  `$D/vpn`" | sha256sum -c --quiet >&2"
     # какая версия стояла до обновления: помощник с 1.1.0 знает свою версию, более старые — нет
     $l += 'if [ -x /usr/local/bin/vpn ]; then v=$(sed -n "s/^VPN_VERSION=\([0-9.]*\).*/\1/p" /usr/local/bin/vpn | head -1); echo "===VPN-PREV version=${v:-1.0.x}==="; fi'
-    $l += 'install -m 755 "$D/vpn" /usr/local/bin/vpn'
+    if ($Name -eq 'setup.sh') { $l += 'install -m 755 "$D/vpn" /usr/local/bin/vpn' }
   }
   $l += @(
     'ls -1dt /root/.vpn-setup/run-* 2>/dev/null | tail -n +6 | xargs -r rm -rf',
@@ -246,7 +255,7 @@ function Invoke-Remote([string]$HostName, [int]$SshPort, [string]$Jump, [string]
 if ($Verify) {
   $ok = $true
   foreach ($pair in @(@('server\setup.sh', $SetupB64, $SetupSha), @('server\vpn', $VpnB64, $VpnSha),
-                      @('server\bridge.sh', $BridgeB64, $BridgeSha))) {
+                      @('server\bridge.sh', $BridgeB64, $BridgeSha), @('server\refresh.sh', $RefreshB64, $RefreshSha))) {
     $emb = [Convert]::FromBase64String($pair[1])
     $calc = Get-Sha256Hex $emb
     $path = Join-Path $PSScriptRoot $pair[0]
@@ -292,15 +301,37 @@ elseif (-not $Server) {
   Say 'Что настраиваем?'
   Say '  1 — сервер за рубежом: установить, обновить до новой версии или починить'
   Say '  2 — мост через российский сервер (зарубежный сервер при этом тоже обновится)'
-  $a = (Read-Host '  1 или 2 [Enter — 1]').Trim()
+  Say '  3 — обновить только помощник и профиль существующего сервера, при желании включить gRPC'
+  Say '  4 — обновить все устройства, скачать профили или добавить устройство'
+  $a = (Read-Host '  1, 2, 3 или 4 [Enter — 1]').Trim()
   if ($a -eq '2') { $Mode = 'bridge' }
+  elseif ($a -eq '3') { $Mode = 'refresh' }
+  elseif ($a -eq '4') {
+    if ($Reset) { Bad 'Сброс ключей недоступен в этом режиме.'; Pause-End; exit 1 }
+    if (-not (Test-Path -LiteralPath "$PSScriptRoot\upgrade.ps1")) { Bad 'Распакуй весь ZIP с GitHub.'; Pause-End; exit 1 }
+    & "$PSScriptRoot\upgrade.ps1" -Port $Port
+    Pause-End
+    return
+  }
+  elseif ($a -and $a -ne '1') { Bad 'Неизвестный режим.'; Pause-End; exit 1 }
   Write-Host ''
 }
 $ProfileIp = Get-ProfileServer
 $Jump = ''
 $bPorts = ''
 
-if ($Mode -eq 'server') {
+if ($Mode -eq 'refresh') {
+  if ($Reset) { Bad 'Режим 3 сохраняет ключи. Запусти без -Reset.'; Pause-End; exit 1 }
+  $Server = Read-Address 'IPv4 действующего зарубежного сервера' ''
+  if (-not (Test-Ipv4 $Server)) { Bad 'Нужен IPv4 сервера.'; Pause-End; exit 1 }
+  $keyName = (Read-Host '  Имя действующего ключа на этом сервере [Enter — clash]').Trim()
+  if (-not $keyName) { $keyName = 'clash' }
+  if ($keyName -notmatch '^[a-zA-Z0-9_-]{1,32}$') { Bad 'Неверное имя ключа.'; Pause-End; exit 1 }
+  Say 'По умолчанию обновятся только помощник vpn и профиль. Все входы сохранятся.'
+  Say 'При первом включении gRPC Xray перезапустится и откроется дополнительный TCP-порт 8443.'
+  $answer = (Read-Host '  Включить gRPC? [д/Н, Enter — оставить как есть]').Trim()
+  $enableGrpc = if ($answer -match '^(д|да|y|yes)$') { '1' } else { '0' }
+} elseif ($Mode -eq 'server') {
   # ---- 1. адрес сервера и его доступность ----
   while ($true) {
     if (-not $Server) { $Server = Read-Address 'IP сервера (из письма хостера)' $ProfileIp }
@@ -339,7 +370,7 @@ if ($Mode -eq 'server') {
     Write-Host 'доступен' -ForegroundColor Green
   } else {
     Write-Host 'нет' -ForegroundColor Yellow
-    Dim 'Похоже, провайдер не пускает к нему напрямую — для этого мост и нужен. Зайду на сервер через мост:'
+    Dim 'Прямое подключение по SSH не удалось. Зайду на сервер через мост:'
     Dim 'шифрование SSH при этом сквозное, пароль сервера мост не видит.'
     $Jump = "$User@$Bridge"; if ($BridgeSshPort -ne 22) { $Jump = "$User@${Bridge}:$BridgeSshPort" }
   }
@@ -370,7 +401,11 @@ if ($Mode -eq 'bridge') {
 }
 
 # ---- 4. установка на зарубежный сервер ----
-$sb = New-Bundle 'setup.sh' $SetupB64 $SetupSha "RESET='$resetVal' NO_COLOR='$noColor' ADD_BRIDGES='$addBridges'" $true
+if ($Mode -eq 'refresh') {
+  $sb = New-Bundle 'refresh.sh' $RefreshB64 $RefreshSha "PC_KEY='$keyName' VPN_IP='$Server' ENABLE_GRPC='$enableGrpc'" $true
+} else {
+  $sb = New-Bundle 'setup.sh' $SetupB64 $SetupSha "RESET='$resetVal' NO_COLOR='$noColor' ADD_BRIDGES='$addBridges'" $true
+}
 $bundlePath = Join-Path $tmp 'bundle.sh'
 $outPath    = Join-Path $tmp 'out.txt'
 [IO.File]::WriteAllText($bundlePath, $sb, $utf8)
@@ -384,16 +419,34 @@ if ($files.Count -eq 0) {
   Bad "Сервер не вернул профиль. Зайди на сервер (ssh root@$Server) и выполни: vpn status"
   Cleanup; Pause-End; exit 1
 }
-$desk = Get-DesktopDir
+$expectedName = if ($Mode -eq 'refresh') { "vpn-$keyName.yaml" } else { 'vpn-clash.yaml' }
+if ($files.Count -ne 1 -or $files[0].Groups['n'].Value -cne $expectedName) {
+  Cleanup
+  throw 'Сервер вернул неожиданный набор файлов. Профиль не сохранён.'
+}
+$desk = Get-ProfileDir
 $saved = @()
 foreach ($f in $files) {
   $bytes = [Convert]::FromBase64String(($f.Groups['b'].Value -replace '\s', ''))
-  $dst = Join-Path $desk $f.Groups['n'].Value
+  $fileName = $f.Groups['n'].Value
+  if ($Mode -eq 'refresh') { $fileName = "vpn-$keyName-$Server.yaml" }
+  $dst = Join-Path $desk $fileName
   if (Test-Path $dst) { Copy-Item $dst "$dst.old" -Force }
   [IO.File]::WriteAllBytes($dst, $bytes)
   $saved += $dst
 }
 Cleanup   # во временной папке лежал профиль с ключом
+
+if ($Mode -eq 'refresh') {
+  Good "Помощник vpn $($info['version']) установлен. Файл профиля сохранён в $($saved[0])"
+  if (-not $env:VPN_TEST_RUNNER) {
+    try { Start-Process explorer.exe -ArgumentList "/select,`"$($saved[0])`"" } catch {}
+  }
+  Say 'Импортируй файл в Clash и сделай его активным. Режим «Правила», группа PROXY.'
+  Say 'Чтобы сравнить узлы, закрой Clash и открой check.cmd. Выбери этот профиль.'
+  Say "На сервере можно проверить ключ командой: vpn test $keyName"
+  Pause-End; exit 0
+}
 
 # ---- 6. проверка с этого компьютера ----
 Write-Host ''
@@ -426,15 +479,12 @@ if ($Mode -eq 'bridge') {
 }
 if ($Mode -eq 'bridge') {
   if ($bridgeBlocked.Count -gt 0) {
-    Warn 'Мост работает, но из твоей сети до него не доходят пакеты. Проверь, не закрыл ли хостер порт,'
-    Warn 'и попробуй с другой сети (раздача с телефона). Если так и останется — попроси хостера сменить IP моста.'
+    Warn 'Подключиться к порту моста не удалось. Проверь правила пересылки и повтори проверку с другой сети.'
   } elseif ($blocked.Count -gt 0) {
-    Good 'Сервер из твоей сети напрямую недоступен, а мост — доступен: профиль сам пойдёт через мост.'
+    Say 'TCP-порт моста доступен. Проверь VPN через мост в Clash.'
   }
 } elseif ($blocked.Count -gt 0) {
-  Warn 'Сервер работает, но часть портов недоступна из твоей сети. Если так и останется —'
-  Warn 'IP сервера, скорее всего, блокирует провайдер: попроси хостера сменить IP и запусти установщик снова.'
-  Dim  'Или настрой мост через российский сервер: запусти установщик и выбери «2».'
+  Warn 'Часть TCP-портов недоступна. Проверь сетевой экран хостера и повтори проверку с другой сети.'
 }
 
 Write-Host ''
@@ -463,7 +513,7 @@ foreach ($b in (($info['bridges'] + '') -split ',' | Where-Object { $_ })) {
   }
 }
 if ($grpcPort) {
-  if ($grpc[0] -match ':1$') { Good "Запасной транспорт gRPC (порт $grpcPort) работает — в профиле он первый." }
+  if ($grpc[0] -match ':1$') { Good "Локальная проверка gRPC на сервере прошла (порт $grpcPort)." }
   else { Warn "Запасной транспорт gRPC (порт $grpcPort) НЕ прошёл проверку. Обычное подключение работает; на сервере: vpn grpc" }
   foreach ($g in ($grpc | Select-Object -Skip 1)) {
     $gip = ($g -split ':')[0]
@@ -477,6 +527,7 @@ Say 'Дальше:'
 Say '  1. Clash Verge → «Профили» → перетащи этот файл в окно и нажми на него, чтобы он стал активным.'
 Say '  2. «Настройки»: «Режим TUN» — ВКЛ, «Системный прокси» — ВЫКЛ. На вкладке «Прокси» режим «Правила».'
 Say '  3. Открой ipleak.net — там должен быть IP зарубежного сервера.'
+Say '  Чтобы проверить все узлы из этой сети, закрой Clash и запусти check.cmd из архива.'
 if ($Mode -eq 'bridge') {
   Say '  В профиле два пути: напрямую (основной) и через мост — он включается сам, если прямой не отвечает.'
   Say "  Проверить мост вручную: вкладка «Прокси» → группа PROXY → BRIDGE-$Bridge-… → ipleak.net."

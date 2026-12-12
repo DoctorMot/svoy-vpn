@@ -1,0 +1,131 @@
+function Read-ProfileNumber([string]$Packet) {
+    # Only the project's ASCII key names are safe to print in a console.
+    try {
+        if ($Packet.Length -gt 524288) { throw 'size' }
+        $json = [Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($Packet))
+        if ($json -cnotmatch '\A\s*\[\s*"[A-Za-z0-9_-]{1,32}"(?:\s*,\s*"[A-Za-z0-9_-]{1,32}")*\s*\]\s*\z') {
+            throw 'format'
+        }
+        [string[]]$names = $json | ConvertFrom-Json -ErrorAction Stop
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($name in $names) {
+            if (-not $seen.Add($name)) { throw 'duplicate' }
+        }
+    } catch { throw 'Сервер прислал некорректный список ключей.' }
+
+    Write-Host ''
+    Write-Host 'Какому устройству нужен профиль?' -ForegroundColor Cyan
+    Write-Host 'Выбери номер из списка в течение 3 минут. Имя печатать не нужно.'
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        Write-Host ('  {0}  {1}' -f ($i + 1), $names[$i])
+    }
+    while ($true) {
+        $answer = Read-Host 'Введи номер и нажми Enter. Для отмены введи 0'
+        if ($null -eq $answer) { return 0 }
+        $answer = $answer.Trim()
+        if ($answer -ceq '0') { return 0 }
+        if ($answer -cmatch '\A[1-9][0-9]{0,7}\z' -and [int]$answer -le $names.Count) {
+            return [int]$answer
+        }
+        Write-Host "Введи число от 1 до $($names.Count)." -ForegroundColor Yellow
+    }
+}
+
+function New-ProfileSessionInfo([string]$Address, [int]$Port) {
+    if ($Port -lt 1 -or $Port -gt 65535 -or $Address -cnotmatch '\A[0-9]{1,3}(?:\.[0-9]{1,3}){3}\z' -or
+        -not ($Address -as [ipaddress]) -or ([ipaddress]$Address).ToString() -cne $Address) {
+        throw 'Проверь IPv4 и порт SSH.'
+    }
+    # .NET Framework can prepend the console's UTF-8 BOM when opening the pipe.
+    # Read just one line so stdin is still usable for the subsequent selection.
+    $remote = "python3 -IBu -c 'import sys,base64;s=sys.stdin.buffer.readline().lstrip(bytes((239,187,191)));exec(base64.b64decode(s.rstrip(),validate=True))'"
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = "$env:SystemRoot\System32\OpenSSH\ssh.exe"
+    $info.Arguments = "-F none -T -a -x -p $Port -o StrictHostKeyChecking=yes -o UpdateHostKeys=no " +
+        '-o ClearAllForwardings=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 ' +
+        "-o ServerAliveCountMax=5 -o NumberOfPasswordPrompts=2 root@$Address `"$remote`""
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::ASCII
+    # Keep the console and stderr attached so OpenSSH handles the password directly.
+    return $info
+}
+
+function Invoke-SessionExchange([Diagnostics.ProcessStartInfo]$Info, [string]$Payload) {
+    $packet = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Payload))
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $Info
+    $started = $false
+    $selected = $false
+    $cancelled = $false
+    $reply = $null
+    $connectionError = @'
+SSH недоступен или связь прервалась. Сравни ошибку выше с подсказками.
+  Permission denied   Проверь пароль root, раскладку и Caps Lock.
+  timed out / refused   Проверь адрес и состояние сервера в панели хостера.
+  Host key verification failed   Сверь отпечаток ключа SSH в консоли хостера.
+Если соединение оборвалось во время обновления, проверь состояние командой
+vpn extra status в консоли сервера. Для скачивания готового комплекта есть пункт 2.
+'@
+    try {
+        try { $started = $process.Start() } catch { throw 'Не удалось запустить OpenSSH.' }
+        if (-not $started) { throw 'Не удалось запустить OpenSSH.' }
+        $pipe = $process.StandardInput.BaseStream
+        try {
+            # The two wire messages are ASCII in every console code page.
+            $bytes = [Text.Encoding]::ASCII.GetBytes($packet + [char]10)
+            $pipe.Write($bytes, 0, $bytes.Length)
+            $pipe.Flush()
+            while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+                if ($line.StartsWith('SV2_KEYS:', [StringComparison]::Ordinal)) {
+                    if ($selected -or $null -ne $reply) { throw 'Сервер повторно запросил выбор ключа.' }
+                    $choiceTime = [Diagnostics.Stopwatch]::StartNew()
+                    $number = Read-ProfileNumber $line.Substring(9)
+                    if ($choiceTime.Elapsed.TotalSeconds -ge 180) {
+                        throw 'На выбор устройства было 3 минуты. Запусти мастер ещё раз и выбери номер из списка.'
+                    }
+                    if ($number) { Write-Host 'Номер выбран. Дождись ответа сервера.' }
+                    $selected = $true
+                    $cancelled = $number -eq 0
+                    $bytes = [Text.Encoding]::ASCII.GetBytes([string]$number + [char]10)
+                    $pipe.Write($bytes, 0, $bytes.Length)
+                    $pipe.Close()
+                } elseif ($line.StartsWith('SV2:', [StringComparison]::Ordinal)) {
+                    if ($null -ne $reply -or $cancelled -or $line.Length -gt 8000004) {
+                        throw 'Неожиданный ответ сервера. Проверь vpn extra status.'
+                    }
+                    $reply = $line.Substring(4)
+                    if (-not $selected) { $pipe.Close() }
+                }
+            }
+            $process.WaitForExit()
+        } catch [IO.IOException] { throw $connectionError }
+        if ($process.ExitCode -eq 255) { throw $connectionError }
+        if ($cancelled) { Write-Host 'Выбор отменён.'; return $null }
+        if ($process.ExitCode -ne 0 -or -not $reply -or $reply.Length % 4 -ne 0 -or
+            $reply -cnotmatch '\A[A-Za-z0-9+/]+={0,2}\z') {
+            throw 'Не получен ответ об успехе. Посмотри сообщение сервера выше.'
+        }
+        return $reply
+    } finally {
+        if ($started) {
+            try { $process.StandardInput.BaseStream.Close() } catch {}
+            try { if (-not $process.WaitForExit(2000)) { $process.Kill() } } catch {}
+        }
+        $process.Dispose()
+    }
+}
+
+function Invoke-ProfileSession([string]$Address, [int]$Port, [string]$Payload) {
+    $info = New-ProfileSessionInfo $Address $Port
+    if (-not (Test-Path -LiteralPath $info.FileName -PathType Leaf)) {
+        throw 'Установи клиент OpenSSH из компонентов Windows.'
+    }
+    Write-Host "Подключаюсь к root@$Address по SSH. Порт $Port."
+    Write-Host 'Дождись строки со словом password. Только тогда введи пароль root' -ForegroundColor Yellow
+    Write-Host 'в этом окне и нажми Enter. Буквы и звёздочки не появятся.'
+    Write-Host 'Если вход по ключу, запроса пароля может не быть.'
+    Write-Host 'После входа дождись сообщения сервера. Не закрывай окно.'
+    return Invoke-SessionExchange $info $Payload
+}
