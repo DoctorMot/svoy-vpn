@@ -14,6 +14,12 @@ $uid = [guid]::NewGuid().ToString()
 $pin = 'a' * 64
 $pub = 'A' * 43
 $ss = [Convert]::ToBase64String([byte[]]::new(16))
+$awg = @{type='wireguard'; server=$ip; name='AWG-51820'; port=51820; ip='10.77.62.2'; udp=$true
+         mtu=1280; 'remote-dns-resolve'=$true; dns=@('1.1.1.1','9.9.9.9')
+         'private-key'=[Convert]::ToBase64String([byte[]](1..32))
+         'public-key'=[Convert]::ToBase64String([byte[]](33..64))
+         'pre-shared-key'=[Convert]::ToBase64String([byte[]](65..96))
+         'amnezia-wg-option'=@{jc=4; jmin=40; jmax=70; s1=75; s2=93; h1=10000; h2=20000; h3=30000; h4=999999999}}
 $pinned = @{server=$ip; sni='node.invalid'; password=$key; fingerprint=$pin; udp=$true}
 $vless = @{server=$ip; type='vless'; uuid=$uid; tls=$true; servername='localhost'; udp=$true
            'client-fingerprint'='chrome'; 'reality-opts'=@{'public-key'=$pub; 'short-id'=''; 'support-x25519mlkem768'=$true}}
@@ -23,7 +29,8 @@ $items = @(
     ($pinned + @{type='anytls'; name='ANYTLS-9443'; port=9443}),
     @{server=$ip; type='ss'; name='SS-8388'; port=8388; udp=$false; cipher='2022-blake3-aes-128-gcm'; password="${ss}:$ss"},
     ($vless + @{name='XHTTP-2053'; port=2053; network='xhttp'; 'xhttp-opts'=@{path='/synthetic/'; mode='stream-one'}}),
-    ($vless + @{name='VLESS-443-MLKEM'; port=443; network='tcp'; flow='xtls-rprx-vision'})
+    ($vless + @{name='VLESS-443-MLKEM'; port=443; network='tcp'; flow='xtls-rprx-vision'}),
+    $awg
 )
 $legacy = @"
   - name: VLESS-443
@@ -77,15 +84,45 @@ try {
         try { $null = Read-ProjectNodes $fixture } catch { $rejected = -not $_.Exception.Message.Contains($key) }
         Assert-Check $rejected 'untrusted fields, malformed JSON, raw errors'
     }
+    $awgEntry = $entries[-1]
+    $awgKeys = @($awg.'private-key',$awg.'pre-shared-key',$awg.'public-key')
+    foreach ($bad in @(
+        $awgEntry.Replace($awg.'private-key', 'invalid'),
+        $awgEntry.Replace($awg.'public-key', $awg.'private-key'),
+        $awgEntry.Replace($awg.'pre-shared-key', ('A' * 43) + '='),
+        $awgEntry.Replace('10.77.62.2', '10.77.62.255'),
+        $awgEntry.Replace('1.1.1.1', '127.0.0.1'),
+        $awgEntry.Replace('"jc":4','"jc":4,"i1":"unknown"'),
+        $awgEntry.Replace('"mtu":1280','"mtu":1280,"allowed-ips":["0.0.0.0/0"]'),
+        $awgEntry.Replace('"port":51820','"port":"51820"'),
+        $awgEntry.Replace('"remote-dns-resolve":true','"remote-dns-resolve":false'),
+        $awgEntry.Replace('"h2":20000','"h2":10000'),
+        $awgEntry.Replace('"h2":20000','"h2":9999'),
+        $awgEntry.Replace('"h2":20000','"h2":"20000"'),
+        $awgEntry.Replace('"h2":20000','"h2":20000.5')
+    )) {
+        Write-Fixture $bad
+        $rejected = $false
+        try { $null = Read-ProjectNodes $fixture } catch {
+            $rejected = $true
+            foreach ($secret in $awgKeys) { Assert-Check (-not $_.Exception.Message.Contains($secret)) 'no AWG secrets in errors' }
+        }
+        Assert-Check $rejected 'AWG strict fields, keys, options, IP, DNS and port'
+    }
     Write-Fixture ($entries + $legacy)
     $nodes = @(Read-ProjectNodes $fixture)
     $auto = Read-AutoGroup $fixture $nodes
     $tests = @($auto) + $nodes
     $json = New-TestConfig $tests
     $cfg = $json | ConvertFrom-Json
-    Assert-Check ($cfg.proxies.Count -eq 8 -and $cfg.listeners.Count -eq 9) 'mixed profile'
+    Assert-Check ($cfg.proxies.Count -eq 9 -and $cfg.listeners.Count -eq 10) 'mixed profile'
     Assert-Check ($cfg.proxies[4].'xhttp-opts'.mode -eq 'stream-one') 'XHTTP'
     Assert-Check ($cfg.proxies[5].'reality-opts'.'support-x25519mlkem768' -eq $true) 'inline MLKEM'
+    $wire = $cfg.proxies[6]
+    Assert-Check ($wire.type -ceq 'wireguard' -and $wire.name -ceq 'node-7' -and $wire.'amnezia-wg-option'.h4 -eq 999999999 -and
+        $wire.'private-key' -ceq $awg.'private-key' -and $wire.'pre-shared-key' -ceq $awg.'pre-shared-key' -and
+        $wire.'public-key' -ceq $awg.'public-key' -and $wire.ip -ceq $awg.ip -and $wire.'remote-dns-resolve' -and
+        $wire.dns.Count -eq 2 -and $wire.port -eq 51820 -and $wire.udp -and $wire.mtu -eq 1280) 'AWG config'
     Assert-Check ($cfg.proxies[0].fingerprint -eq $pin -and $cfg.proxies[1].alpn[0] -eq 'h3') 'pin and alpn'
     Assert-Check ($json -notmatch 'untrusted|MATCH,DIRECT|skip-cert-verify') 'test isolation'
     # Exercise the actual entry point. Even if validation regresses, no executable can be launched.
@@ -152,9 +189,10 @@ try {
         $line = "SV:${http}:${connect}:1234:0.010:0.020:0.030$tail"
         [pscustomobject]@{ Lines=@($body,$line); Code=$code }
     }
-    function Invoke-Scenario([hashtable]$Failures=@{}, [int]$Miss=-1, [switch]$Tunnel, [switch]$Single) {
-        if ($Single) {
-            $nodes = @($nodes[0])
+    function Invoke-Scenario([hashtable]$Failures=@{}, [int]$Miss=-1, [switch]$Tunnel, [switch]$Single, [switch]$Wire) {
+        if ($Single -or $Wire) {
+            $index = if ($Wire) { 6 } else { 0 }
+            $nodes = @($nodes[$index])
             $tests = @($auto) + $nodes
         }
         $session = @{ screen=[Collections.Generic.List[string]]::new(); downloads=@(); tcp=0; tls=0
@@ -179,10 +217,15 @@ try {
         Assert-Check ($result.Report -ceq $fixture -and $result.Profile -ceq 'ALL.yaml' -and
             $result.Message -and -not $result.Message.Contains($key)) 'guided outcome and saved report'
         $report = [IO.File]::ReadAllText($fixture)
-        Assert-Check ($report -notmatch "$ip|192\.0\.2\.123|$pin|$uid|$key" -and
-            $report.Contains('HY2-443 | QUIC/UDP')) 'summary privacy'
-        if ($Single) {
-            Assert-Check ($session.tcp -eq 0 -and $session.tls -eq 0) 'QUIC only'
+        Assert-Check ($report -notmatch "$ip|192\.0\.2\.123|$pin|$uid|$key") 'summary privacy'
+        foreach ($secret in $awgKeys) {
+            Assert-Check (-not $report.Contains($secret) -and -not $screen.Contains($secret) -and
+                -not $result.Message.Contains($secret)) 'AWG summary privacy'
+        }
+        if (-not $Wire) { Assert-Check ($report.Contains('HY2-443 | QUIC/UDP')) 'HY2 transport' }
+        if (-not $Single) { Assert-Check ($report.Contains('AWG-51820 | AmneziaWG/UDP')) 'AWG transport' }
+        if ($Single -or $Wire) {
+            Assert-Check ($session.tcp -eq 0 -and $session.tls -eq 0) 'UDP only'
             $rounds = 3
         } else {
             Assert-Check ($session.tcp -eq 12 -and $session.tls -eq 4) 'TCP vs QUIC, TLS only for REALITY'
@@ -201,6 +244,9 @@ try {
     Assert-Check (($normal.Downloads -join ',') -ceq ((@(0) + $nodes.LocalPort) -join ',')) 'one download per passing node'
     $single = Invoke-Scenario -Single
     Assert-Check ($single.Suggested -ceq 'HY2-443' -and $single.Downloads.Count -eq 2) 'one download after three rounds'
+    $wireTest = Invoke-Scenario -Wire
+    Assert-Check ($wireTest.Suggested -ceq 'AWG-51820' -and $wireTest.Downloads.Count -eq 2 -and
+        -not $wireTest.Log.Contains('QUIC')) 'AWG only'
     $already = Invoke-Scenario -Tunnel
     Assert-Check ($already.Result.Status -ceq 'tunnel') 'guided tunnel'
     Assert-Check ($null -eq $already.Suggested -and $already.Log.Contains('Выключи TUN')) 'no suggestion with TUN'

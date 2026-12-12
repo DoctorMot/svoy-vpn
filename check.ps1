@@ -38,11 +38,65 @@ function Find-Mihomo {
     return Select-LocalFile 'Выбери verge-mihomo.exe в папке установленного Clash Verge' 'Mihomo|verge-mihomo.exe;verge-mihomo-alpha.exe;mihomo.exe'
 }
 
+function Read-ProjectAwg($Record) {
+    # Accept only this project's inline AWG schema. Rebuild the nested options
+    # instead of passing arbitrary WireGuard fields from a profile to Mihomo.
+    $keys = @('private-key','public-key','pre-shared-key')
+    $allowed = $keys + @('name','type','port','server','ip','udp','mtu','dns','remote-dns-resolve','amnezia-wg-option')
+    $fields = @{}
+    foreach ($p in $Record.PSObject.Properties) {
+        if ($p.Name -cnotin $allowed) { throw 'AWG field' }
+        if ($p.Name -cin 'mtu','port') {
+            if ($p.Value -isnot [int] -and $p.Value -isnot [long]) { throw 'AWG number' }
+        } elseif ($p.Name -cin 'udp','remote-dns-resolve') {
+            if ($p.Value -isnot [bool] -or -not $p.Value) { throw 'AWG boolean' }
+        } elseif ($p.Name -ceq 'dns') {
+            if ($p.Value -isnot [array] -or $p.Value.Count -ne 2 -or
+                $p.Value[0] -isnot [string] -or $p.Value[0] -cne '1.1.1.1' -or
+                $p.Value[1] -isnot [string] -or $p.Value[1] -cne '9.9.9.9') { throw 'AWG DNS' }
+        } elseif ($p.Name -ceq 'amnezia-wg-option') {
+            if ($p.Value -isnot [PSCustomObject]) { throw 'AWG options' }
+            $opts = @{}
+            $fixed = @{jc=4; jmin=40; jmax=70; s1=75; s2=93}
+            $headers = @()
+            foreach ($option in $p.Value.PSObject.Properties) {
+                $n = $option.Name
+                $v = $option.Value
+                if ($v -isnot [int] -and $v -isnot [long]) { throw 'AWG option type' }
+                if ($n -cin $fixed.Keys) {
+                    if ($v -ne $fixed[$n]) { throw 'AWG option value' }
+                } elseif ($n -cin 'h1','h2','h3','h4') {
+                    if ($v -lt 10000 -or $v -gt 999999999 -or $v -in $headers) { throw 'AWG header' }
+                    $headers += $v
+                } else { throw 'AWG option name' }
+                $opts[$n] = $v
+            }
+            if ($opts.Count -ne 9) { throw 'AWG option count' }
+            $fields[$p.Name] = $opts
+            continue
+        } elseif ($p.Value -isnot [string]) { throw 'AWG string' }
+        $fields[$p.Name] = $p.Value
+    }
+    if ($fields.Count -ne $allowed.Count -or $fields.name -cne 'AWG-51820' -or $fields.port -ne 51820 -or
+        $fields.mtu -ne 1280 -or $fields.ip -cnotmatch '\A10\.77\.62\.(?:[2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])\z') {
+        throw 'AWG profile'
+    }
+    $seen = @()
+    foreach ($key in $keys) {
+        $raw = $fields[$key]
+        if ($raw -cnotmatch '\A[A-Za-z0-9+/]{43}=\z' -or $raw -cin $seen -or $raw -ceq (('A' * 43) + '=') -or
+            [Convert]::ToBase64String([Convert]::FromBase64String($raw)) -cne $raw) { throw 'AWG key' }
+        $seen += $raw
+    }
+    return $fields
+}
+
 function Read-InlineProxy([string]$Json) {
     # В профиле 2.0 дополнительные узлы — однострочные JSON-объекты в списке YAML.
     # Не передаём ядру произвольные опции, имена, пути, провайдеры и правила.
     $record = $Json | ConvertFrom-Json
     if ($record -isnot [PSCustomObject]) { throw 'JSON' }
+    if ($record.type -is [string] -and $record.type -ceq 'wireguard') { return Read-ProjectAwg $record }
     $fields = @{}
     $nested = @{
         'reality-opts' = @('public-key','short-id','support-x25519mlkem768')
@@ -144,11 +198,17 @@ function Convert-ProjectNode($Item, [int]$Number) {
         $node.password = $Item.password
         $node.udp = $false
         $label = "SS-$port"
+    } elseif ($Item.type -ceq 'wireguard' -and $Item['amnezia-wg-option'] -is [hashtable]) {
+        # Only Read-ProjectAwg creates structured options. Legacy YAML is flat.
+        $node = $Item.Clone()
+        $node.name = "node-$Number"
+        $label = 'AWG-51820'
     } else { throw 'type' }
     if ($bridge) { $label = "Мост №$Number / $label" }
     [pscustomobject]@{
         Label = $label; Bridge = $bridge; Proxy = $node; LocalPort = 0; Group = $false
         Quic = $Item.type -in 'hysteria2','tuic'
+        Awg = $Item.type -ceq 'wireguard'
     }
 }
 
@@ -385,6 +445,9 @@ function Invoke-Checks($Tests, [string]$Server) {
     if (@($nodes | Where-Object { $_.Quic }).Count) {
         Write-Result 'HY2 и TUIC используют QUIC по UDP. Проверяем HTTPS через туннель без пробного подключения TCP к их портам.'
     }
+    if (@($nodes | Where-Object { $_.Awg }).Count) {
+        Write-Result 'AmneziaWG использует UDP. Проверяем HTTPS через туннель без обращения к этому порту по TCP.'
+    }
     $stats = @{}
     foreach ($node in $Tests) {
         $stats[$node.LocalPort] = @{ TCP=0; ipify=0; gstatic=0 }
@@ -405,7 +468,7 @@ function Invoke-Checks($Tests, [string]$Server) {
             }
             $score = $stats[$node.LocalPort]
             $prefix = "$round/$rounds $($node.Label)"
-            if (-not $node.Group -and -not $node.Quic) {
+            if (-not $node.Group -and -not $node.Quic -and -not $node.Awg) {
                 $timer = [Diagnostics.Stopwatch]::StartNew()
                 $tcp = Test-Socket $node.Proxy.server $node.Proxy.port 4000
                 Write-Result "  $prefix TCP=$tcp ($($timer.ElapsedMilliseconds) мс)"
@@ -431,7 +494,8 @@ function Invoke-Checks($Tests, [string]$Server) {
     $shortOnly = @()
     foreach ($node in $Tests) {
         $score = $stats[$node.LocalPort]
-        $transport = if ($node.Group) { '' } elseif ($node.Quic) { 'QUIC/UDP, ' } else { "TCP $($score.TCP)/$rounds, " }
+        $transport = if ($node.Group) { '' } elseif ($node.Quic) { 'QUIC/UDP, ' }
+                     elseif ($node.Awg) { 'AmneziaWG/UDP, ' } else { "TCP $($score.TCP)/$rounds, " }
         Write-Result "$($node.Label) | $($transport)ожидаемый IP $($score.ipify)/$rounds, HTTPS 204 $($score.gstatic)/$rounds."
         if ($score.ipify -eq $rounds -and $score.gstatic -eq $rounds) {
             Write-Result '  Обе короткие проверки прошли во всех раундах.'
@@ -449,6 +513,7 @@ function Invoke-Checks($Tests, [string]$Server) {
         } elseif ($score.ipify -eq 0 -and $score.gstatic -eq 0) {
             if ($node.Group) { Write-Result '  Группа AUTO не прошла проверку.' }
             elseif ($node.Quic) { Write-Result '  Нет подтверждённого ответа через QUIC. Доступность UDP отдельно не проверялась.' }
+            elseif ($node.Awg) { Write-Result '  Нет подтверждённого ответа через AmneziaWG. Доступность UDP отдельно не проверялась.' }
             elseif ($score.TCP) { Write-Result '  TCP открывался, но подтвердить работу туннеля не удалось.' }
             else { Write-Result '  Нет TCP-соединения с портом узла.' }
         } else {
@@ -463,7 +528,7 @@ function Invoke-Checks($Tests, [string]$Server) {
     if ($full.Count) {
         Write-Result "Все короткие проверки и загрузку 64 КиБ прошли $($full -join ', ')."
         if (-not $alreadyConnected) {
-            $pick = $full | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
+            $pick = $full | Where-Object { $_ -cmatch '\A(?:AWG-51820|(?:HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?)\z' } | Select-Object -First 1
             if ($null -ne $Suggested) { $Suggested.Value = $pick }
         }
     } elseif (-not $shortOnly.Count) {
@@ -657,8 +722,10 @@ try {
         }
         if (-not $ready -or $core.HasExited) { throw 'Тестовое ядро не запустилось. Проверь версию Clash Verge и исходный YAML.' }
     }
+    # The local listeners can start before Mihomo finishes loading its providers.
+    Start-Sleep -Milliseconds 400
     $report = Join-Path $PSScriptRoot ("VPN-check-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
-    Write-Result "Свой VPN 2.1.2 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
+    Write-Result "Свой VPN 2.2.0 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
     $hybrid = @($nodes | Where-Object { $_.Proxy.type -eq 'vless' -and $_.Proxy['reality-opts']['support-x25519mlkem768'] })
     if ($hybrid.Count) { Write-Result "Поддержка X25519MLKEM768 в профиле включена для узлов: $($hybrid.Label -join ', ')." }
     Write-Result 'Отдельное ядро Mihomo. Системный прокси и TUN для проверки не требуются.'

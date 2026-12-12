@@ -1,6 +1,8 @@
 # Серверные скрипты — только LF, иначе bash на сервере споткнётся о \r
 *.sh        text eol=lf
 server/vpn  text eol=lf
+server/SHA256SUMS text eol=lf
+VERSION     text eol=lf
 *.py        text eol=lf
 *.in        text eol=lf
 # Windows-файлы хранятся как есть (CRLF + BOM для кириллицы в PowerShell 5.1),

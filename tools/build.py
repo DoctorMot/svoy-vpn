@@ -2,6 +2,7 @@
 """Собирает install.ps1: вшивает серверные скрипты (base64 + SHA-256).
 Запуск из корня репозитория: python3 tools/build.py"""
 import base64, hashlib, pathlib, re, sys
+import server_bundle
 root = pathlib.Path(__file__).resolve().parent.parent
 version = (root / "VERSION").read_text().strip()
 def blob(name):
@@ -25,7 +26,9 @@ print(f"install.ps1 собран: v{version}")
 v2 = (root / "tools/upgrade.ps1.in").read_text(encoding="utf-8").replace("@VERSION@", version)
 assert v2.count("@SESSION@") == 1
 v2 = v2.replace("@SESSION@", (root / "tools/session.ps1.in").read_text(encoding="utf-8").rstrip())
-for file in ("vpn", "transports.py", "profiles.py", "upgrade.py"):
+for file in ("vpn", "transports.py", "profiles.py", "awg.py", "upgrade.py"):
     v2 = v2.replace("@SHA_" + file + "@", blob(file)[1])
 assert "@SHA_" not in v2
+(root / "server" / "SHA256SUMS").write_bytes(server_bundle.manifest(
+    {f: (root / "server" / f).read_bytes().replace(b"\r\n", b"\n") for f in server_bundle.FILES}))
 (root / "upgrade.ps1").write_bytes(b"\xef\xbb\xbf" + v2.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))

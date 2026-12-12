@@ -223,6 +223,23 @@ def bundle(work, stack, xray, sing_box, mihomo):
     checked = work / "syntax"
     checked.mkdir()
     run(mihomo, "-t", "-d", checked, "-f", combined)
+    # Exercise the exact CLI exports against the template emitted by server/vpn.
+    import shutil
+    import awg
+    peers = awg.build(upgrade.ids(config)) if shutil.which("awg") else None
+    targets = [(["h2"], ["HY2-443"]), (["h2", "vls"], ["HY2-443", "VLESS-443"])]
+    if peers:
+        targets += [(["awg"], ["AWG-51820"]), (["h2", "awg"], ["HY2-443", "AWG-51820"]),
+                    ([], [n["name"] for n in nodes[:4]] + ["AWG-51820"] + [n["name"] for n in nodes[4:]])]
+    for choice, expected in targets:
+        packet = upgrade.render(issued, state, device, HOST, path, peers, choice)
+        if [n["name"] for n in yaml.safe_load(packet["ALL.yaml"])["proxies"]] != expected:
+            raise ValueError("unrequested nodes")
+        upgrade.export(packet, HOST, choice)
+        outputs = (upgrade.OUTPUT / ("v2-" + device)).glob("*.yaml")
+        result = next(f for f in outputs if f.read_text() == packet["ALL.yaml"])
+        run(mihomo, "-t", "-d", checked, "-f", result)
+    print(f"{len(targets)} SSH exports passed the Mihomo parser", flush=True)
     kinds = sorted(n["network"] if n["type"] == "vless" else n["type"] for n in nodes)
     if kinds != ["anytls", "grpc", "hysteria2", "ss", "tcp", "tcp", "tuic", "xhttp"]:
         raise ValueError("incomplete profile")

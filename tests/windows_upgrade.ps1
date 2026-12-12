@@ -12,7 +12,9 @@ assert data.isascii()
 tree = ast.parse(data)
 packet = ast.literal_eval(tree.body[0].value)
 assert packet['server'] == '192.0.2.4' and packet['action'] == 'install' and packet['user'] == 'demo'
-assert set(packet['files']) == {'profiles.py','transports.py','upgrade.py','vpn'}
+assert set(packet['files']) == {'profiles.py','transports.py','awg.py','upgrade.py','vpn'}
+assert any(isinstance(node, ast.For) and set(ast.literal_eval(node.iter)) == set(packet['files'])
+           for node in ast.walk(tree))
 for name, text in packet['files'].items():
     content = (pathlib.Path('server') / name).read_bytes().replace(b'\r\n', b'\n')
     assert base64.b64decode(text, validate=True) == content
@@ -27,12 +29,12 @@ $old = $env:LOCALAPPDATA
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('svoy-test-' + [Guid]::NewGuid().ToString('N'))
 try {
     $env:LOCALAPPDATA = $tmp
-    $files = @{'ALL.yaml'='тест'; 'HY2-443.yaml'='ok'; 'VLESS-443-MLKEM.yaml'='ok'; 'links.txt'='synthetic'}
+    $files = @{'ALL.yaml'='тест'; 'HY2-443.yaml'='ok'; 'AWG-51820.yaml'='ok'; 'VLESS-443-MLKEM.yaml'='ok'; 'links.txt'='synthetic'}
     $folder = Save-Profiles (Packet $files)
     foreach ($key in $files.Keys) {
         if ([IO.File]::ReadAllText((Join-Path $folder $key)) -cne $files[$key]) { throw 'File transfer failed' }
     }
-    foreach ($bad in @(@{'ALL.yaml'='ok'; '../unsafe.yaml'='bad'}, @{'ALL.yaml'=42}, @{'missing'='ok'})) {
+    foreach ($bad in @(@{'ALL.yaml'='ok'; '../unsafe.yaml'='bad'}, @{'ALL.yaml'='ok'; 'AWG-123.yaml'='bad'}, @{'ALL.yaml'=42}, @{'missing'='ok'})) {
         $rejected = $false
         try { $null = Save-Profiles (Packet $bad) } catch { $rejected = $true }
         if (-not $rejected) { throw 'Invalid download accepted' }

@@ -82,7 +82,40 @@ def links(nodes):
     return "\n".join(result) + "\n"
 
 
-def render(template, extra, path):
+def _selection(names, selection):
+    """Resolve CLI choices to node positions in the requested fallback order."""
+    if isinstance(selection, str):
+        selection = [selection]
+    tokens = [part.strip().lower() for arg in selection or () for part in arg.split(",")]
+    if not tokens or tokens == ["all"]:
+        return list(range(len(names)))
+    if "all" in tokens:
+        raise ValueError("Укажи либо all, либо отдельные варианты подключения.")
+
+    aliases = {"h2": "hy2", "hysteria2": "hy2", "vls": "vless", "amneziawg": "awg"}
+    groups = {"hy2", "vless", "tuic", "ss", "anytls", "xhttp", "mlkem", "grpc", "awg"}
+    choices = {name.lower(): [i] for i, name in enumerate(names)}
+    for i, name in enumerate(names):
+        # Keep plain VLESS separate from MLKEM, XHTTP, gRPC and bridge endpoints.
+        match = re.fullmatch(r"([a-z0-9]+)-[0-9]+(-mlkem)?", name.lower())
+        if match:
+            group = "mlkem" if match[2] else match[1]
+            if group in groups:
+                choices.setdefault(group, []).append(i)
+
+    selected = []
+    for token in tokens:
+        key = aliases.get(token, token)
+        if key not in choices:
+            if key in groups:
+                raise ValueError(f"Вариант {key.upper()} не подключён для этого устройства.")
+            raise ValueError("Проверь список вариантов. Укажи h2, vls, tuic, ss, anytls, xhttp, "
+                             "mlkem, grpc, awg или точное имя доступного узла.")
+        selected.extend(choices[key])
+    return list(dict.fromkeys(selected))
+
+
+def render(template, extra, path, selection=None):
     """Use the existing DNS, split routing, IP exclusions and key from vpn yaml."""
     before, rest = template.split("\nproxies:\n", 1)
     entries, rest = rest.split("\nproxy-groups:\n", 1)
@@ -105,10 +138,17 @@ def render(template, extra, path):
     blocks = ["  - " + json.dumps(n, separators=(",", ":")) for n in additions]
     blocks += [record.rstrip() for record in records]
     names = [n["name"] for n in nodes]
-    if len(set(names)) != len(names) or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", n) for n in names):
+    if len({n.lower() for n in names}) != len(names) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", n) for n in names):
         raise ValueError("Invalid node labels")
+    selected = _selection(names, selection)
+    bridges = {n["server"] for n in regular if n["name"].startswith("BRIDGE-")}
 
     def profile(indexes):
+        # Strip omitted bridge addresses even in individual exports from a larger set.
+        routing = rules
+        for address in bridges.difference(nodes[i]["server"] for i in indexes):
+            routing = routing.replace(f"  - IP-CIDR,{address}/32,DIRECT,no-resolve\n", "")
         labels = ", ".join(names[i] for i in indexes)
         data = "\n".join(blocks[i] for i in indexes)
         multiple = len(indexes) > 1
@@ -120,8 +160,8 @@ def render(template, extra, path):
                 "  - name: PROXY\n    type: select\n    proxies: [" + order + ", DIRECT]\n"
                 "  - name: AUTO\n" + group + "\n"
                 "  - name: GLOBAL\n    type: select\n    proxies: [PROXY, " +
-                order + ", DIRECT]\n\nrules:\n" + rules)
+                order + ", DIRECT]\n\nrules:\n" + routing)
 
-    files = {"ALL.yaml": profile(range(len(nodes))), "links.txt": links(nodes)}
-    files.update({name + ".yaml": profile([i]) for i, name in enumerate(names)})
+    files = {"ALL.yaml": profile(selected), "links.txt": links(nodes[i] for i in selected)}
+    files.update({names[i] + ".yaml": profile([i]) for i in selected})
     return files

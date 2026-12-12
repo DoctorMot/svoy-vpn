@@ -8,12 +8,13 @@ param(
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $Utf8 = [Text.UTF8Encoding]::new($false,$true)
-$version = '2.1.2'
+$version = '2.2.0'
 $expected = @{
-    'vpn'='dd82fcdd15571b3a731a49ddf5fe5d53d6583b74bed9c913593b77e6b8b6581a'
+    'vpn'='cef2f252a750423ffe7f4d34b3dcd581d97378912661ef933c499d1196a81372'
     'transports.py'='2d04e11ea5361dbd6e9f187aed8609d41e61356b195c09ddcafd63abb718c284'
-    'profiles.py'='ed3a7bdcee7eda3514ce5480329c4f5cbd8a08b948631d2aab5cea94a9ab926f'
-    'upgrade.py'='53cd6cd80476b19cc474d5b7b88adc0ab6a9127dbfd388b3446bb803da42d95d'
+    'profiles.py'='c908f493eadd91fe15fbfff406d06048a627859d5da6ec562f064b560eefcdb1'
+    'awg.py'='3b3e6363020f72566adadc631898b9900b46c4aab5eedbeddfa04551c32b57b4'
+    'upgrade.py'='769b3c783c212252501284c26a90730696c9a37133cc39447ba69ab9956a7105'
 }
 
 function Read-Bundle {
@@ -40,7 +41,7 @@ import base64, os, pathlib, signal, subprocess, sys, tempfile
 signal.signal(signal.SIGHUP,signal.SIG_IGN)
 os.umask(0o077)
 with tempfile.TemporaryDirectory() as folder:
-    for name in ("upgrade.py","vpn","transports.py","profiles.py"):
+    for name in ("upgrade.py","vpn","transports.py","profiles.py","awg.py"):
         (pathlib.Path(folder)/name).write_bytes(base64.b64decode(packet["files"][name],validate=True))
     result = subprocess.run([sys.executable, "-IB", folder+"/upgrade.py", "--return-files",
         packet["action"], packet["user"], packet["server"]])
@@ -187,7 +188,7 @@ function Save-Profiles([string]$Packet) {
         $collection = $Utf8.GetString([Convert]::FromBase64String($Packet)) | ConvertFrom-Json
         if (-not $collection.'ALL.yaml') { throw 'missing' }
         foreach ($pair in $collection.PSObject.Properties) {
-            if ($pair.Name -cnotmatch '^(ALL|(?:VLESS|XHTTP|GRPC|HY2|TUIC|ANYTLS|SS|BRIDGE)-[A-Za-z0-9_.-]+)\.yaml$|^links\.txt$' -or
+            if ($pair.Name -cnotmatch '\A(?:(?:ALL|AWG-51820|(?:VLESS|XHTTP|GRPC|HY2|TUIC|ANYTLS|SS|BRIDGE)-[A-Za-z0-9_.-]+)\.yaml|links\.txt)\z' -or
                 $pair.Value -isnot [string]) { throw 'filename' }
         }
     } catch { throw 'Ответ не содержит корректного комплекта. Выбери пункт 2 для повторного скачивания.' }
@@ -344,7 +345,7 @@ function Invoke-GuidedCheck([string]$Path, [string]$Address, [switch]$AfterUpdat
     if ($outcome.Status -eq 'ok' -and $selected -and $outcome.Profile) {
         Write-Host $outcome.Message -ForegroundColor Green
         $chosen = $outcome.Profile
-        if ($Bundle -and $selected -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$') {
+        if ($Bundle -and $selected -cmatch '\A(?:AWG-51820|(?:HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?)\z') {
             $single = Join-Path (Split-Path -Parent $chosen) "$selected.yaml"
             if (Test-Path -LiteralPath $single -PathType Leaf) { $chosen = $single }
         }

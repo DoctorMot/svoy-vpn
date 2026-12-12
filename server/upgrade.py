@@ -23,9 +23,11 @@ import uuid
 
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE))
+import awg
 import profiles
 import transports
 
+PROFILE_SELECTION = 1
 SB_VERSION = "1.14.9"
 DIGEST = {
     "amd64": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
@@ -43,7 +45,7 @@ XH = "svoy-xhttp.service"
 SERVICES = [SB, XH]
 PORTS = list(transports.PORTS.values()) + [(profiles.XPORT, "tcp")]
 MARKER = "svoy-vpn-v2"
-SOURCES = ("profiles.py", "transports.py", "upgrade.py")
+SOURCES = ("profiles.py", "transports.py", "awg.py", "upgrade.py")
 NAME = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 MAIN = "xray.service"
 
@@ -251,7 +253,7 @@ def add_device(config, name):
     if not name:
         name = "device-" + secrets.token_hex(5)
     if name in used:
-        raise Problem("Такой ключ уже есть. Выбери пункт 2 для скачивания или задай другое имя.")
+        raise Problem(f"Такой ключ уже есть. Используй vpn profile {name} или выбери другое имя.")
     identity = str(uuid.uuid4())
     for item in inbounds:
         network = item.get("streamSettings", {}).get("network", "tcp")
@@ -275,6 +277,95 @@ def revoked_ids():
 
 def metadata():
     return json.loads((ACTIVE / "members.json").read_text()) if ACTIVE.exists() else {}
+
+
+def awg_installed():
+    unit_file = SYSTEM / awg.SERVICE
+    if unit_file.is_symlink() or (unit_file.exists() and
+            not unit_file.read_text().startswith("# " + awg.MARK + "\n")):
+        raise Problem("Обнаружен сторонний файл службы AmneziaWG. Остановка.")
+    return unit_file.exists() or (ACTIVE / "awg.json").exists()
+
+
+def awg_state():
+    if not awg_installed():
+        return None
+    if not active(awg.SERVICE):
+        raise Problem("AmneziaWG остановлен. Проверь systemctl status svoy-awg. Для отключения используй vpn awg off.")
+    state = awg.read(ACTIVE / "awg.json")
+    awg.check_peers(state)
+    return state
+
+
+def manage_awg(action):
+    installed = awg_installed()
+    unit_file = SYSTEM / awg.SERVICE
+    path = ACTIVE / "awg.json"
+    if action == "status":
+        missing = awg.missing()
+        if missing:
+            tell("Не установлены " + ", ".join(missing) + ".")
+        if not installed:
+            tell("AmneziaWG выключен. Для подключения после установки пакетов — vpn awg on.")
+            return
+        state = awg_state()
+        tell(f"AmneziaWG работает. UDP {awg.PORT}, устройств {len(state['users'])}.")
+        return
+    if action == "off":
+        if installed:
+            if unit_file.exists():
+                run("systemctl", "disable", "--now", awg.SERVICE, timeout=100)
+            if active(awg.SERVICE) or Path("/sys/class/net", awg.IFACE).exists():
+                raise Problem("Интерфейс AmneziaWG ещё работает. Файлы сохранены.")
+            try:
+                awg.remove_firewall()
+            except (awg.Error, OSError, subprocess.SubprocessError):
+                tell("Проверь правила UFW с пометкой svoy-awg-v2. Не удалось убрать их автоматически.")
+            unit_file.unlink(missing_ok=True)
+            run("systemctl", "daemon-reload")
+            path.unlink(missing_ok=True)
+        tell("AmneziaWG выключен. Остальные входы сохранены.")
+        return
+    if action != "on":
+        raise Problem("Используй vpn awg status, vpn awg on или vpn awg off.")
+    if installed:
+        awg_state()
+        tell("AmneziaWG уже включён. Для скачивания используй vpn profile ИМЯ.")
+        return
+    members = metadata().get("ids", {})
+    if not members or not all(active(s) for s in SERVICES):
+        raise Problem("Нужны работающие дополнительные входы. Проверь vpn extra status.")
+    keys = ids(json.loads(BASE.read_text()))
+    revoked = revoked_ids()
+    if any(keys.get(n) != uid or hashlib.sha256(uid.casefold().encode()).hexdigest() in revoked
+           for n, uid in members.items()):
+        raise Problem("Состав ключей изменился. Сначала выполни vpn extra sync.")
+    wan = awg.preflight()
+    state = awg.build(members)
+    save(path, json.dumps(state))
+    try:
+        save(unit_file, awg.UNIT, 0o644)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "--now", awg.SERVICE, timeout=115)
+        awg_state()
+        awg.firewall(wan)
+    except BaseException:
+        tell("Запуск не удался. Проверка причины — journalctl -u svoy-awg -n 15 --no-pager")
+        manage_awg("off")
+        raise
+    tell(f"AmneziaWG включён, UDP {awg.PORT}. Для получения нового файла введи vpn profile ИМЯ.")
+
+
+def render(template, state, user, ip, path, peers, selection):
+    nodes = transports.nodes(state, user, ip)
+    if peers:
+        nodes.append(awg.node(peers, user, ip))
+    try:
+        return profiles.render(template, nodes, path, selection)
+    except ValueError as exc:
+        if selection and str(exc).startswith(("Укажи ", "Вариант ", "Проверь список")):
+            raise Problem(str(exc)) from None
+        raise Problem("Не удалось собрать профиль. Проверь настройки и имена узлов.") from None
 
 
 def base_profile(user, ip, folder, base=None):
@@ -374,6 +465,7 @@ def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, orig
     previous = folder / "previous"
     staged = False
     base_changed = False
+    peers_changed = False
     try:
         for dest, (src, mode) in changes.items():
             put(src, dest, mode)
@@ -402,6 +494,9 @@ def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, orig
                 raise Problem("Не удалось запустить Xray с новым устройством.")
         if not all(active(s) for s in SERVICES):
             raise Problem("Один из сервисов остановился после запуска.")
+        if (ACTIVE / "awg.json").exists():
+            peers_changed = True
+            awg.sync(awg.read(ACTIVE / "awg.json"))
     except BaseException:
         tell("Восстанавливаю прежние файлы и состояние сервисов.")
         failures = []
@@ -424,6 +519,12 @@ def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, orig
             attempt("current", ACTIVE.rename, nextdir)
         if previous.exists():
             attempt("previous", previous.rename, ACTIVE)
+        if peers_changed:
+            try:
+                awg.sync(awg.read(ACTIVE / "awg.json"))
+            except Exception:
+                failures.append("awg syncconf")
+                attempt("остановка AmneziaWG", run, "systemctl", "stop", awg.SERVICE)
 
         def restore(dest, copy):
             if copy.exists():
@@ -455,6 +556,8 @@ def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, orig
 
 
 def disable():
+    if awg_installed():
+        manage_awg("off")
     installed = [s for s in SERVICES if (SYSTEM / s).is_file()]
     if not ACTIVE.exists() and not installed:
         tell("Дополнительные входы не установлены.")
@@ -484,7 +587,12 @@ def disable():
     tell("Дополнительные входы отключены. Основной Xray и его ключи сохранены.")
 
 
-def generate(action, user, server):
+def generate(action, user, server, selection=None):
+    if selection and action not in ("new", "profile"):
+        raise Problem("Выбор вариантов доступен только для vpn new и vpn profile.")
+    if action == "awg":
+        manage_awg(user)
+        return {}
     if action == "off":
         disable()
         return {}
@@ -492,6 +600,8 @@ def generate(action, user, server):
         for s in SERVICES:
             tell(f"{s} — " + ("работает" if active(s) else "выключена"))
         tell(f"Профилей с дополнительными входами — {len(metadata().get('ids', {}))}.")
+        if awg_installed():
+            manage_awg("status")
         return {}
     if action not in ("sync", "install", "new", "profile", "revoke") or (user and not NAME.fullmatch(user)):
         raise Problem("Неверная команда или имя устройства. См. vpn help.")
@@ -566,6 +676,12 @@ def generate(action, user, server):
         members[user] = keys[user]
         updated.discard(token(keys[user]))
 
+    # An explicit export of other transports need not depend on a stopped AWG service.
+    tokens = {t.strip().lower() for arg in selection or () for t in arg.split(",")}
+    needs_awg = not tokens or not tokens.isdisjoint({"awg", "awg-51820", "amneziawg", "all"})
+    peers = awg_state() if action != "profile" or needs_awg else None
+    if peers and action == "profile" and {n: p["id"] for n, p in peers["users"].items()} != members:
+        raise Problem("Состав ключей AmneziaWG изменился. Проверь vpn extra status.")
     ip = str(ipaddress.IPv4Address(server or meta.get("server", "")))
     path = meta.get("path") or "/" + secrets.token_hex(12) + "/"
     xray = shutil.which("xray")
@@ -592,7 +708,7 @@ def generate(action, user, server):
                 raise Problem("Настройки REALITY или состав ключей изменились. Повтори пункт 1 для обновления XHTTP.")
             state = transports.load_state(ACTIVE)
             tell(f"Скачиваю комплект «{user}».")
-            return profiles.render(template, transports.nodes(state, user, ip), path)
+            return render(template, state, user, ip, path, peers, selection)
         tell("Готовлю отдельные входы для существующего сервера.")
         binary = LIB / "sing-box"
         if not binary.is_file() or meta.get("version") != SB_VERSION:
@@ -603,7 +719,10 @@ def generate(action, user, server):
         state = prepare(nextdir, config, members, path, binary, xray)
         save(nextdir / "members.json", json.dumps({"ids": members, "path": path, "server": ip,
                                                  "version": SB_VERSION}))
-        files = profiles.render(template, transports.nodes(state, user, ip), path) if template else {}
+        if peers:
+            peers = awg.build(members, peers)
+            save(nextdir / "awg.json", json.dumps(peers))
+        files = render(template, state, user, ip, path, peers, selection) if template else {}
         activate(folder, nextdir, xray, binary, new_base=new_base, original=original,
                  revoked=updated if updated != excluded else None)
         # Older installations wrote the private key to a world-readable file.
@@ -616,6 +735,42 @@ def generate(action, user, server):
         if files:
             tell(f"Готов комплект «{user}». Дополнительные входы доступны для {len(members)} устройств.")
         return files
+
+
+def export(files, ip, selection):
+    # Do not overwrite a full export when issuing a subset, or put more credentials
+    # in a selected file when the owner later regenerates the full profile.
+    header = files["ALL.yaml"].splitlines()[0]
+    match = re.fullmatch(r"# Профиль Clash Verge — ключ «([A-Za-z0-9_-]{1,32})», сервер ([0-9.]+)", header)
+    if match is None or match[2] != ip:
+        raise Problem("Не удалось определить имя или адрес устройства. Проверь vpn list.")
+    user = match[1]
+    folder = OUTPUT / ("v2-" + user)
+    if folder.is_symlink():
+        raise Problem("Каталог ключей оказался ссылкой.")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    labels = [k[:-5] for k in files if k.endswith(".yaml") and k != "ALL.yaml"]
+    filtered = bool(selection) and not (len(selection) == 1 and selection[0].lower().strip() == "all")
+    if filtered:
+        digest = hashlib.sha256("\n".join(labels).encode()).hexdigest()[:16]
+        profile = folder / f"selected-{digest}.yaml"
+        save(profile, files["ALL.yaml"])
+        tell("Выбор меняет только этот файл. Ранее выданный доступ сохраняется.")
+    else:
+        for name, text in files.items():
+            save(folder / name, text)
+        profile = folder / "ALL.yaml"
+    local = user + ("." + "-".join(labels) if filtered else "")
+    if len(local) > 105:
+        local = user + "." + digest
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", user, re.I):
+        local = "vpn." + local
+    tell(f"Профиль «{user}» готов. Варианты подключения — " + ", ".join(labels))
+    tell(f"Файл на сервере — {profile}")
+    tell("В новом окне PowerShell на компьютере выполни команду ниже.")
+    tell(f'  scp root@{ip}:{profile} "$env:USERPROFILE\\Downloads\\{local}.yaml"')
+    tell(f"В «Загрузках» появится {local}.yaml. Отправь его лично владельцу устройства.")
 
 
 def main(argv):
@@ -638,28 +793,25 @@ def main(argv):
         remote = argv[:1] == ["--return-files"]
         args = argv[1:] if remote else argv
         action, user, ip = (args + ["", "", ""])[:3]
-        files = generate(action or "status", user, ip)
+        selection = args[3:]
+        if action == "awg" and (remote or len(args) != 2):
+            raise Problem("Используй vpn awg status, vpn awg on или vpn awg off.")
+        files = generate(action or "status", user, ip, selection)
         if remote:
             payload = json.dumps(files, ensure_ascii=False).encode()
             print("SV2:" + base64.b64encode(payload).decode(), flush=True)
         elif files:
-            # The original generator includes the actual selected key in this private header.
-            header = files["ALL.yaml"].splitlines()[0]
-            match = re.search(r"ключ «([A-Za-z0-9_-]{1,32})»", header)
-            if match is None:
-                raise Problem("Не удалось определить имя устройства. Скачай комплект через пункт 2.")
-            user = match[1]
-            folder = OUTPUT / ("v2-" + user)
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for name, text in files.items():
-                save(folder / name, text)
-            tell(f"Файлы с ключами сохранены в {folder}. Не публикуй их.")
+            try:
+                export(files, ip, selection)
+            except OSError:
+                raise Problem("Не удалось записать YAML. Проверь vpn list и место на диске, "
+                              "затем повтори vpn profile ИМЯ с нужными вариантами.") from None
 
 
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except Problem as why:
+    except (Problem, awg.Error) as why:
         tell(str(why))
         sys.exit(1)
     except Exception as exc:

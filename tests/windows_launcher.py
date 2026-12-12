@@ -28,7 +28,7 @@ class Launcher(unittest.TestCase):
         # No profile, saved address or credential from an actual installation.
         (self.root / "server.txt").write_bytes(b"192.0.2.1\r\n")
         (self.root / "server").mkdir()
-        for name in ("vpn", "profiles.py", "transports.py", "upgrade.py"):
+        for name in ("vpn", "profiles.py", "transports.py", "awg.py", "upgrade.py"):
             shutil.copyfile(ROOT / "server" / name, self.root / "server" / name)
 
         # Any attempt to contact SSH, open Explorer or run a network test fails
