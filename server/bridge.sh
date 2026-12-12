@@ -15,7 +15,7 @@
 # Весь человекочитаемый вывод идёт в stderr, в stdout — только служебная строка ===VPN-INFO …===.
 set -Eeuo pipefail
 
-VERSION=1.2.0                               # сверяется с файлом VERSION при сборке (tools/build.py)
+VERSION=1.3.0                               # сверяется с файлом VERSION при сборке (tools/build.py)
 UPSTREAM="${UPSTREAM:-}"                    # IP зарубежного сервера
 BRIDGE_PORTS="${BRIDGE_PORTS:-443 8443}"    # «443» или «443:8443» (порт моста:порт сервера), через пробел;
                                             # первый — основной, остальные — запасные (8443 — gRPC, vpn grpc on)
@@ -96,7 +96,11 @@ is_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; 
 # ============================================================================
 step 1/5 "Проверка сервера"
 [ "$(id -u)" = 0 ] || die "Нужны права root: зайди как root или выполни через sudo."
-[ -r /etc/os-release ] && . /etc/os-release
+# os-release тоже задаёт VERSION. Из него нужны только название и тип ОС.
+if [ -r /etc/os-release ]; then
+  ID=$(source /etc/os-release && echo "$ID")
+  PRETTY_NAME=$(source /etc/os-release && echo "${PRETTY_NAME:-$ID}")
+fi
 case "${ID:-}" in
   ubuntu|debian) ok "${PRETTY_NAME:-$ID}" ;;
   *) die "Поддерживаются Ubuntu 22.04/24.04 и Debian 12. Здесь: ${PRETTY_NAME:-неизвестная система}" ;;

@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 
 # ---------- настройки (можно переопределить переменными окружения) ----------
-XRAY_VERSION="${XRAY_VERSION:-v26.3.27}"   # проверенная версия: 26.9+ не пускает клиентов mihomo
+XRAY_VERSION="${XRAY_VERSION:-v26.3.27}"   # проверено с Mihomo 1.19.33, TCP и gRPC
 # официальный установщик XTLS/Xray-install — закреплён на проверенном коммите и сверяется по SHA-256
 XRAY_INSTALL_COMMIT="${XRAY_INSTALL_COMMIT:-e741a4f56d368afbb9e5be3361b40c4552d3710d}"
 XRAY_INSTALL_SHA256="${XRAY_INSTALL_SHA256:-7f70c95f6b418da8b4f4883343d602964915e28748993870fd554383afdbe555}"
