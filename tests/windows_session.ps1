@@ -64,6 +64,7 @@ if number == b"0\n":
 assert number == b"2\n"
 send("SV2", {"ALL.yaml":"PRIVATE" * 30000})
 '@
+$answers.Enqueue('')
 $answers.Enqueue('4')
 $answers.Enqueue('abc')
 $answers.Enqueue('2')
@@ -81,11 +82,9 @@ Assert-Session ($output.Count -eq 1 -and $answers.Count -eq 0) 'single result wi
 $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($output[0])) | ConvertFrom-Json
 Assert-Session ($decoded.'ALL.yaml' -ceq ('PRIVATE' * 30000)) 'large transfer'
 Assert-Session (($screen -ccontains '  1  phone') -and ($screen -ccontains '  2  Phone')) 'case-sensitive keys'
-foreach ($cancel in @('', '0')) {
-    $answers.Enqueue($cancel)
-    $output = Invoke-MockSession $pick
-    Assert-Session ($null -eq $output -and $answers.Count -eq 0) 'cancel'
-}
+$answers.Enqueue('0')
+$output = Invoke-MockSession $pick
+Assert-Session ($null -eq $output -and $answers.Count -eq 0) 'cancel'
 $one = $server + [char]10 + @'
 send("SV2_KEYS", ["one"])
 assert sys.stdin.buffer.readline() == b"1\n"

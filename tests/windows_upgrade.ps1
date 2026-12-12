@@ -6,7 +6,9 @@ $bundle = Read-Bundle
 $payload = New-Payload $bundle install demo 192.0.2.4
 $parser = @"
 import ast, base64, pathlib, sys
-data = sys.stdin.buffer.read().decode('ascii')
+# Windows PowerShell may prefix piped text with a BOM on code page 65001.
+data = sys.stdin.buffer.read().decode('utf-8-sig')
+assert data.isascii()
 tree = ast.parse(data)
 packet = ast.literal_eval(tree.body[0].value)
 assert packet['server'] == '192.0.2.4' and packet['action'] == 'install' and packet['user'] == 'demo'

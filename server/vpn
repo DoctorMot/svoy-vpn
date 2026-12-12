@@ -7,7 +7,7 @@ set -uo pipefail
 # перезапускается), команда всё равно доработает до конца: проверка и откат не пропадут.
 trap '' HUP
 
-VPN_VERSION=2.1.1   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
+VPN_VERSION=2.1.2   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
 EXTRA=/usr/local/lib/svoy-vpn-v2/upgrade.py
 CFG="${VPN_CONFIG:-/usr/local/etc/xray/config.json}"
 OUT="${VPN_OUT:-/root/vpn-keys}"

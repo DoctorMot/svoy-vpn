@@ -2,7 +2,8 @@
 # Отдельное ядро Mihomo получает только узлы из профиля через stdin. Каждый
 # локальный прокси закреплён за одним узлом, без TUN и системного прокси.
 param([string]$ProfilePath, [string]$CorePath, [switch]$OfferServerCheck,
-      [ValidateRange(1,65535)][int]$SshPort = 22, [ref]$Suggested)
+      [ValidateRange(1,65535)][int]$SshPort = 22, [ref]$Suggested,
+      [switch]$Guided, [ref]$Outcome, [string]$ExpectedServer)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
@@ -13,7 +14,11 @@ function Select-LocalFile([string]$Title, [string]$Filter) {
         $dialog.Title = $Title
         $dialog.Filter = $Filter
         $dialog.InitialDirectory = [Environment]::GetFolderPath('Desktop')
-        if ($dialog.ShowDialog() -ne 'OK') { throw 'Выбор файла отменён.' }
+        if ($Guided -and $Filter -like '*yaml*' -and $env:LOCALAPPDATA) {
+            $profiles = Join-Path $env:LOCALAPPDATA 'Svoy-VPN\Profiles'
+            if (Test-Path -LiteralPath $profiles -PathType Container) { $dialog.InitialDirectory = $profiles }
+        }
+        if ($dialog.ShowDialog() -ne 'OK') { throw [OperationCanceledException]::new('Выбор файла отменён.') }
         return $dialog.FileName
     } finally { $dialog.Dispose() }
 }
@@ -25,6 +30,10 @@ function Find-Mihomo {
             $binary = Join-Path $folder "$app\verge-mihomo.exe"
             if (Test-Path -LiteralPath $binary -PathType Leaf) { return $binary }
         }
+    }
+    if ($Guided) {
+        Write-Host 'Для теста нужна программа из папки установленного Clash Verge.'
+        Write-Host 'Выбери verge-mihomo.exe и нажми «Открыть». Если Clash Verge ещё не установлен, нажми «Отмена».'
     }
     return Select-LocalFile 'Выбери verge-mihomo.exe в папке установленного Clash Verge' 'Mihomo|verge-mihomo.exe;verge-mihomo-alpha.exe;mihomo.exe'
 }
@@ -295,8 +304,20 @@ function Test-WebRequest([string]$Url, [int]$Port, [string]$ExpectedIP, $TlsProb
 }
 
 function Write-Result([string]$Line) {
-    Write-Host $Line
-    Add-Content -LiteralPath $report -Value $Line -Encoding UTF8
+    if (-not $Guided) { Write-Host $Line }
+    try { Add-Content -LiteralPath $report -Value $Line -Encoding UTF8 }
+    catch { throw 'Не удалось записать отчёт. Распакуй архив в папку «Загрузки» и повтори проверку.' }
+}
+
+function Set-CheckOutcome([string]$Status, [string]$Message) {
+    if ($null -eq $Outcome) { return }
+    $saved = if ($report -and [IO.File]::Exists($report)) { $report } else { '' }
+    $Outcome.Value = [pscustomobject]@{
+        Status = $Status
+        Report = $saved
+        Profile = [string]$ProfilePath
+        Message = $Message
+    }
 }
 
 function Get-CoreResult([string[]]$Lines) {
@@ -346,6 +367,10 @@ function Invoke-Checks($Tests, [string]$Server) {
     $downloadUrl = 'https://speed.cloudflare.com/__down?bytes=65536'
     $alreadyConnected = $false
     if ($null -ne $Suggested) { $Suggested.Value = $null }
+    if ($Guided) {
+        Write-Host 'Проверка идёт автоматически. Пока ничего не вводи.' -ForegroundColor Cyan
+        Write-Host 'Сначала проверяю интернет без тестового VPN и скачиваю 64 КиБ.'
+    }
     foreach ($site in $urls.Keys) {
         $test = Test-WebRequest $urls[$site] 0 $Server
         Write-Result "Без прокси $site=$($test.Result) | $($test.Meta)"
@@ -368,8 +393,16 @@ function Invoke-Checks($Tests, [string]$Server) {
     for ($round = 1; $round -le $rounds; $round++) {
         $order = @($Tests)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
+        if ($Guided) {
+            Write-Host "Проверка подключений. Раунд $round из $rounds." -ForegroundColor Cyan
+            $position = 0
+        }
         foreach ($node in $order) {
             if ($core.HasExited) { throw 'Ядро Mihomo остановилось до завершения проверки.' }
+            if ($Guided) {
+                $position++
+                Write-Host "  [$position/$($order.Count)]  $($node.Label)"
+            }
             $score = $stats[$node.LocalPort]
             $prefix = "$round/$rounds $($node.Label)"
             if (-not $node.Group -and -not $node.Quic) {
@@ -404,6 +437,7 @@ function Invoke-Checks($Tests, [string]$Server) {
             Write-Result '  Обе короткие проверки прошли во всех раундах.'
             if ($node.Group) { continue }
             if ($core.HasExited) { throw 'Ядро Mihomo остановилось до завершения проверки.' }
+            if ($Guided) { Write-Host "Скачиваю 64 КиБ через $($node.Label)..." }
             $label = "$(Get-Date -Format HH:mm:ss) $($node.Label) speed.cloudflare.com"
             $probe = Test-WebRequest $downloadUrl $node.LocalPort $Server -MeasureSize
             $requests.Add([pscustomobject]@{ Label=$label; Reply=$probe })
@@ -425,16 +459,27 @@ function Invoke-Checks($Tests, [string]$Server) {
         Write-Result "Только короткие проверки прошли у $($shortOnly -join ', ')."
         Write-Result 'Если speed.cloudflare.com недоступен, по одному этому тесту нельзя судить о работе VPN.'
     }
+    $pick = $null
     if ($full.Count) {
         Write-Result "Все короткие проверки и загрузку 64 КиБ прошли $($full -join ', ')."
-        if (-not $alreadyConnected -and $null -ne $Suggested) {
-            $Suggested.Value = $full | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
+        if (-not $alreadyConnected) {
+            $pick = $full | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
+            if ($null -ne $Suggested) { $Suggested.Value = $pick }
         }
     } elseif (-not $shortOnly.Count) {
         Write-Result 'Ни один отдельный узел не прошёл обе короткие проверки во всех раундах.'
     }
     if ($alreadyConnected) {
         Write-Result 'Рекомендации нет. Выключи TUN и другие VPN, затем проверь профиль ещё раз.'
+        Set-CheckOutcome 'tunnel' 'Компьютер уже выходит в интернет через этот сервер. Выйди из Clash Verge через значок у часов, отключи остальные VPN и повтори проверку.'
+    } elseif ($pick) {
+        Set-CheckOutcome 'ok' "Проверка прошла через $pick. Адрес сервера совпал, сайты ответили, все 64 КиБ получены."
+    } elseif ($full.Count) {
+        Set-CheckOutcome 'none' "Проверку прошёл только маршрут через мост. Для ручного выбора открой в Clash Verge проверенный профиль. Подробности есть в отчёте."
+    } elseif ($shortOnly.Count) {
+        Set-CheckOutcome 'none' 'Короткие запросы прошли, а загрузку 64 КиБ подтвердить не удалось. Возможен сбой сайта проверки.'
+    } else {
+        Set-CheckOutcome 'none' 'Ни один вариант не прошёл все проверки. Подробности есть в отчёте.'
     }
 }
 
@@ -539,28 +584,48 @@ function Invoke-ServerCheck($DirectNodes, [long]$Start, [long]$Stop) {
     Write-ServerResult $rows $DirectNodes
 }
 
+function Get-ExpectedServer($DirectNodes) {
+    $expectedFile = Join-Path $PSScriptRoot 'server.txt'
+    if ($ExpectedServer) {
+        $address = $ExpectedServer
+    } elseif (Test-Path -LiteralPath $expectedFile) {
+        $address = [IO.File]::ReadAllText($expectedFile).Trim()
+    } elseif ($DirectNodes.Count) {
+        $address = $DirectNodes[0].Proxy.server
+    } else { throw 'В профиле только мост. Выбери общий YAML или укажи IPv4 сервера выхода в server.txt.' }
+    if ($address -notmatch '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' -or -not ($address -as [ipaddress]) -or
+        ([ipaddress]$address).ToString() -ne $address) { throw 'Проверь IPv4 сервера и содержимое server.txt.' }
+    if (@($DirectNodes | Where-Object { $_.Proxy.server -ne $address }).Count) {
+        throw 'Адрес в YAML отличается от ожидаемого. Выбери профиль нужного сервера.'
+    }
+    return $address
+}
+
 $core = $null
 $started = $false
 $work = $null
+$report = ''
+$failureHint = 'Не удалось прочитать профиль. Выбери исходный файл ALL.yaml или отдельный YAML из своего комплекта.'
+if ($null -ne $Suggested) { $Suggested.Value = $null }
+if ($null -ne $Outcome) { $Outcome.Value = $null }
 try {
-    Write-Host 'Свой VPN. Проверка соединения с компьютера' -ForegroundColor Cyan
-    if (-not $ProfilePath) { Write-Host 'Закрой Clash Verge через трей и выключи другие VPN. Выбери YAML своего сервера.' }
-    Write-Host 'Для проверки нужны api.ipify.org, www.gstatic.com и cp.cloudflare.com. На входах REALITY также проверим обычный HTTPS с именем из профиля.'
-    Write-Host 'С speed.cloudflare.com загрузим 64 КиБ без прокси и по одному разу через каждый узел, прошедший короткие проверки.'
+    if ($Guided) {
+        if (-not $ProfilePath) {
+            Write-Host 'В открывшемся окне выбери ALL.yaml для проверки всех подключений.'
+            Write-Host 'Чтобы проверить одно подключение, выбери его YAML. Нажми «Открыть».'
+        }
+    } else {
+        Write-Host 'Свой VPN. Проверка соединения с компьютера' -ForegroundColor Cyan
+        if (-not $ProfilePath) { Write-Host 'Закрой Clash Verge через трей и выключи другие VPN. Выбери YAML своего сервера.' }
+        Write-Host 'Для проверки нужны api.ipify.org, www.gstatic.com и cp.cloudflare.com. На входах REALITY также проверим обычный HTTPS с именем из профиля.'
+        Write-Host 'С speed.cloudflare.com загрузим 64 КиБ без прокси и по одному разу через каждый узел, прошедший короткие проверки.'
+    }
     if (-not $ProfilePath) { $ProfilePath = Select-LocalFile 'Профиль «Свой VPN»' 'Профиль Clash|*.yaml;*.yml' }
     $ProfilePath = (Resolve-Path -LiteralPath $ProfilePath).Path
     $nodes = @(Read-ProjectNodes $ProfilePath)
     $direct = @($nodes | Where-Object { -not $_.Bridge })
-    $expectedFile = Join-Path $PSScriptRoot 'server.txt'
-    if (Test-Path -LiteralPath $expectedFile) {
-        $server = [IO.File]::ReadAllText($expectedFile).Trim()
-        if (-not ($server -as [ipaddress])) { throw 'Не удалось прочитать адрес из server.txt.' }
-    } elseif ($direct.Count) {
-        $server = $direct[0].Proxy.server
-    } else { throw 'В профиле только мост. Выбери общий YAML или укажи IPv4 сервера выхода в server.txt.' }
-    if (@($direct | Where-Object { $_.Proxy.server -ne $server }).Count) {
-        throw 'Адрес в YAML отличается от ожидаемого. Выбери профиль нужного сервера.'
-    }
+    $server = Get-ExpectedServer $direct
+    $failureHint = 'Не удалось запустить проверку. Убедись, что Clash Verge установлен и закрыт через значок у часов.'
     if (-not $CorePath) { $CorePath = Find-Mihomo }
     $CorePath = (Resolve-Path -LiteralPath $CorePath).Path
     $version = [regex]::Match((& $CorePath -v | Out-String), 'v\d+\.\d+\.\d+').Value
@@ -593,12 +658,13 @@ try {
         if (-not $ready -or $core.HasExited) { throw 'Тестовое ядро не запустилось. Проверь версию Clash Verge и исходный YAML.' }
     }
     $report = Join-Path $PSScriptRoot ("VPN-check-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
-    Write-Result "Свой VPN 2.1.1 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
+    Write-Result "Свой VPN 2.1.2 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
     $hybrid = @($nodes | Where-Object { $_.Proxy.type -eq 'vless' -and $_.Proxy['reality-opts']['support-x25519mlkem768'] })
     if ($hybrid.Count) { Write-Result "Поддержка X25519MLKEM768 в профиле включена для узлов: $($hybrid.Label -join ', ')." }
     Write-Result 'Отдельное ядро Mihomo. Системный прокси и TUN для проверки не требуются.'
     $requests = New-Object 'System.Collections.Generic.List[object]'
     $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $failureHint = 'Проверка прервалась. Закрой Clash Verge через значок у часов и повтори проверку профиля.'
     Invoke-Checks @($tests) $server
     $stop = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (-not $core.HasExited) { $core.Kill() }
@@ -610,9 +676,25 @@ try {
         try { Invoke-ServerCheck $xrayNodes $start $stop }
         catch { Write-Result 'Сверка с сервером недоступна. Проверки с ПК сохранены.' }
     }
-    Write-Host "Готово. Отправляй только отчёт $report" -ForegroundColor Green
-    Write-Host 'Профили YAML и файл links.txt содержат ключи доступа. Оставь их у себя.'
+    if (-not $Guided) {
+        Write-Host "Готово. Отправляй только отчёт $report" -ForegroundColor Green
+        Write-Host 'Профили YAML и файл links.txt содержат ключи доступа. Оставь их у себя.'
+    }
 } catch {
+    if ($null -ne $Suggested) { $Suggested.Value = $null }
+    $status = 'error'
+    # Never echo third-party parser errors, process arguments or filenames into a guided message.
+    if ($_.Exception -is [OperationCanceledException]) {
+        $status = 'cancel'
+        $failureHint = 'Выбор файла отменён. Проверка не запускалась.'
+    } elseif ($_.Exception.Message -match '^(Адрес в YAML отличается|В профиле только мост\.|Проверь IPv4 сервера|Не найден curl\.exe|Не удалось записать отчёт\.|Тестовое ядро не запустилось\.)') {
+        $failureHint = $_.Exception.Message
+    }
+    Set-CheckOutcome $status $failureHint
+    if ($Guided) {
+        if ($null -eq $Outcome) { Write-Host $failureHint -ForegroundColor Yellow }
+        return
+    }
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
 } finally {

@@ -13,13 +13,17 @@ function Read-ProfileNumber([string]$Packet) {
         }
     } catch { throw 'Сервер прислал некорректный список ключей.' }
 
-    Write-Host 'Выбери ключ для этого устройства. Скачаются только его профили.' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host 'Какому устройству нужен профиль?' -ForegroundColor Cyan
+    Write-Host 'Выбери номер из списка в течение 3 минут. Имя печатать не нужно.'
     for ($i = 0; $i -lt $names.Count; $i++) {
         Write-Host ('  {0}  {1}' -f ($i + 1), $names[$i])
     }
     while ($true) {
-        $answer = ([string](Read-Host 'Номер ключа, Enter или 0 для отмены')).Trim()
-        if (-not $answer -or $answer -ceq '0') { return 0 }
+        $answer = Read-Host 'Введи номер и нажми Enter. Для отмены введи 0'
+        if ($null -eq $answer) { return 0 }
+        $answer = $answer.Trim()
+        if ($answer -ceq '0') { return 0 }
         if ($answer -cmatch '\A[1-9][0-9]{0,7}\z' -and [int]$answer -le $names.Count) {
             return [int]$answer
         }
@@ -56,7 +60,14 @@ function Invoke-SessionExchange([Diagnostics.ProcessStartInfo]$Info, [string]$Pa
     $selected = $false
     $cancelled = $false
     $reply = $null
-    $connectionError = 'SSH недоступен. При предупреждении о ключе хоста сверь его через панель хостера. Если связь прервалась, проверь vpn extra status.'
+    $connectionError = @'
+SSH недоступен или связь прервалась. Сравни ошибку выше с подсказками.
+  Permission denied   Проверь пароль root, раскладку и Caps Lock.
+  timed out / refused   Проверь адрес и состояние сервера в панели хостера.
+  Host key verification failed   Сверь отпечаток ключа SSH в консоли хостера.
+Если соединение оборвалось во время обновления, проверь состояние командой
+vpn extra status в консоли сервера. Для скачивания готового комплекта есть пункт 2.
+'@
     try {
         try { $started = $process.Start() } catch { throw 'Не удалось запустить OpenSSH.' }
         if (-not $started) { throw 'Не удалось запустить OpenSSH.' }
@@ -69,7 +80,12 @@ function Invoke-SessionExchange([Diagnostics.ProcessStartInfo]$Info, [string]$Pa
             while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
                 if ($line.StartsWith('SV2_KEYS:', [StringComparison]::Ordinal)) {
                     if ($selected -or $null -ne $reply) { throw 'Сервер повторно запросил выбор ключа.' }
+                    $choiceTime = [Diagnostics.Stopwatch]::StartNew()
                     $number = Read-ProfileNumber $line.Substring(9)
+                    if ($choiceTime.Elapsed.TotalSeconds -ge 180) {
+                        throw 'На выбор устройства было 3 минуты. Запусти мастер ещё раз и выбери номер из списка.'
+                    }
+                    if ($number) { Write-Host 'Номер выбран. Дождись ответа сервера.' }
                     $selected = $true
                     $cancelled = $number -eq 0
                     $bytes = [Text.Encoding]::ASCII.GetBytes([string]$number + [char]10)
@@ -106,6 +122,10 @@ function Invoke-ProfileSession([string]$Address, [int]$Port, [string]$Payload) {
     if (-not (Test-Path -LiteralPath $info.FileName -PathType Leaf)) {
         throw 'Установи клиент OpenSSH из компонентов Windows.'
     }
-    Write-Host 'Проверь адрес. Пароль при вводе в OpenSSH не отображается.'
+    Write-Host "Подключаюсь к root@$Address по SSH. Порт $Port."
+    Write-Host 'Дождись строки со словом password. Только тогда введи пароль root' -ForegroundColor Yellow
+    Write-Host 'в этом окне и нажми Enter. Буквы и звёздочки не появятся.'
+    Write-Host 'Если вход по ключу, запроса пароля может не быть.'
+    Write-Host 'После входа дождись сообщения сервера. Не закрывай окно.'
     return Invoke-SessionExchange $info $Payload
 }

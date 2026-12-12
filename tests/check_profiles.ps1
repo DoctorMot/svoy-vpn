@@ -88,7 +88,27 @@ try {
     Assert-Check ($cfg.proxies[5].'reality-opts'.'support-x25519mlkem768' -eq $true) 'inline MLKEM'
     Assert-Check ($cfg.proxies[0].fingerprint -eq $pin -and $cfg.proxies[1].alpn[0] -eq 'h3') 'pin and alpn'
     Assert-Check ($json -notmatch 'untrusted|MATCH,DIRECT|skip-cert-verify') 'test isolation'
-    function Write-Result([string]$Line) { $session.log.Add($Line) }
+    # Exercise the actual entry point. Even if validation regresses, no executable can be launched.
+    $result = $null
+    $chosen = 'stale'
+    $missingExe = "$fixture.missing"
+    & "$root\check.ps1" -Guided -ProfilePath $fixture -CorePath $missingExe -ExpectedServer '192.0.2.1' -Suggested ([ref]$chosen) -Outcome ([ref]$result)
+    Assert-Check ($result.Status -eq 'error' -and -not $result.Report -and $null -eq $chosen -and
+        $result.Message.Contains('Адрес в YAML') -and $result.Profile -ceq $fixture) 'guided mismatch and no stale recommendation'
+    & "$root\check.ps1" -Guided -ProfilePath $fixture -CorePath $missingExe -ExpectedServer $ip -Outcome ([ref]$result)
+    Assert-Check ($result.Status -eq 'error' -and $result.Message.Contains('Clash Verge') -and
+        -not $result.Message.Contains($fixture)) 'guided missing executable without raw error'
+    Write-Fixture @('  - {"password":"' + $key)
+    & "$root\check.ps1" -Guided -ProfilePath $fixture -CorePath $missingExe -Outcome ([ref]$result)
+    Assert-Check ($result.Status -eq 'error' -and -not $result.Report -and
+        $result.Message.Contains('ALL.yaml') -and -not $result.Message.Contains($key)) 'guided parser privacy'
+
+    # Replace the dialog in memory to keep cancellation deterministic on a headless machine.
+    $cancelMock = $source.Replace("    Add-Type -AssemblyName System.Windows.Forms", "    throw [OperationCanceledException]::new()")
+    Assert-Check ($cancelMock -cne $source) 'file dialog mocked'
+    & ([scriptblock]::Create($cancelMock)) -Guided -CorePath $missingExe -Outcome ([ref]$result) 6>$null
+    Assert-Check ($result.Status -eq 'cancel' -and -not $result.Report -and -not $result.Profile) 'guided cancel returns to caller'
+
     function Test-Socket($Address,$Port) { $session.tcp++; 'OK' }
     function Start-Sleep { }
     # Stub only curl so all request construction and response parsing runs as on Windows.
@@ -137,15 +157,28 @@ try {
             $nodes = @($nodes[0])
             $tests = @($auto) + $nodes
         }
-        $session = @{ log=[Collections.Generic.List[string]]::new(); downloads=@(); tcp=0; tls=0
+        $session = @{ screen=[Collections.Generic.List[string]]::new(); downloads=@(); tcp=0; tls=0
                       failures=$Failures; miss=$Miss; tunnel=$Tunnel }
         $core = @{HasExited=$false}
         $requests = [Collections.Generic.List[object]]::new()
         $chosen = 'previous'
         $Suggested = [ref]$chosen
+        $Guided = $true
+        $report = $fixture
+        $ProfilePath = 'ALL.yaml'
+        $result = $null
+        $Outcome = [ref]$result
+        function Write-Host([string]$Object,[string]$ForegroundColor) { $session.screen.Add($Object) }
+        Set-Content -LiteralPath $fixture -Value '' -Encoding UTF8
         Invoke-Checks $tests $ip
         Write-Details "[TCP] 127.0.0.1:1234 --> $key using AUTO[node-1]" $requests
-        $report = $session.log -join ' '
+        $screen = $session.screen -join ' '
+        Assert-Check ($screen -notmatch "ipify|gstatic|Mihomo=|CONNECT=|$key|$ip|$uid|$pin" -and
+            $screen.Contains('64 КиБ') -and $screen.Contains('Раунд 1 из') -and
+            $screen.Contains("[1/$($tests.Count)]")) 'short guided progress without diagnostics'
+        Assert-Check ($result.Report -ceq $fixture -and $result.Profile -ceq 'ALL.yaml' -and
+            $result.Message -and -not $result.Message.Contains($key)) 'guided outcome and saved report'
+        $report = [IO.File]::ReadAllText($fixture)
         Assert-Check ($report -notmatch "$ip|192\.0\.2\.123|$pin|$uid|$key" -and
             $report.Contains('HY2-443 | QUIC/UDP')) 'summary privacy'
         if ($Single) {
@@ -159,15 +192,17 @@ try {
         Assert-Check ($requests.Count -eq $shortCount + ($session.downloads.Count - 1)) 'include all proxied requests'
         Assert-Check ($session.downloads -notcontains $auto.LocalPort -and
             @($session.downloads | Where-Object { $_ -eq 0 }).Count -eq 1) 'one control, no AUTO download'
-        return [pscustomobject]@{ Suggested=$chosen; Log=$report; Downloads=$session.downloads }
+        return [pscustomobject]@{ Suggested=$chosen; Log=$report; Downloads=$session.downloads; Result=$result }
     }
 
     $normal = Invoke-Scenario
+    Assert-Check ($normal.Result.Status -ceq 'ok' -and $normal.Result.Message.Contains('HY2-443')) 'guided success'
     Assert-Check ($normal.Suggested -ceq 'HY2-443' -and $normal.Log.Contains('байт=65536/65536')) 'full result'
     Assert-Check (($normal.Downloads -join ',') -ceq ((@(0) + $nodes.LocalPort) -join ',')) 'one download per passing node'
     $single = Invoke-Scenario -Single
     Assert-Check ($single.Suggested -ceq 'HY2-443' -and $single.Downloads.Count -eq 2) 'one download after three rounds'
     $already = Invoke-Scenario -Tunnel
+    Assert-Check ($already.Result.Status -ceq 'tunnel') 'guided tunnel'
     Assert-Check ($null -eq $already.Suggested -and $already.Log.Contains('Выключи TUN')) 'no suggestion with TUN'
     $first = $nodes[0].LocalPort
     $unstable = Invoke-Scenario -Miss $first
@@ -184,6 +219,7 @@ try {
     $fail[$nodes[1].LocalPort] = 'timeout'
     $fail[$nodes[2].LocalPort] = 'invalid'
     $short = Invoke-Scenario -Failures $fail
+    Assert-Check ($short.Result.Status -ceq 'none' -and $short.Result.Message.Contains('64 КиБ')) 'guided no recommendation'
     Assert-Check ($null -eq $short.Suggested -and $short.Log.Contains('Только короткие проверки') -and
         $short.Log.Contains('HTTP-302') -and $short.Log.Contains('timeout')) 'no suggestion for incomplete probes'
     Write-Host 'OK: profile compatibility, node isolation, bounded downloads, selection and redacted summaries'
