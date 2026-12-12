@@ -7,19 +7,20 @@ set -uo pipefail
 # перезапускается), команда всё равно доработает до конца: проверка и откат не пропадут.
 trap '' HUP
 
-VPN_VERSION=2.1.0   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
+VPN_VERSION=2.1.1   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
 EXTRA=/usr/local/lib/svoy-vpn-v2/upgrade.py
 CFG="${VPN_CONFIG:-/usr/local/etc/xray/config.json}"
 OUT="${VPN_OUT:-/root/vpn-keys}"
 BRIDGES="${VPN_BRIDGES:-/etc/svoy-vpn/bridges}"   # мосты через Россию: строки «IP ПОРТ»
 GPORT=""; GSVC=""                                  # запасной вход gRPC (vpn grpc on) — заполняет load
-mkdir -p "$OUT"; chmod 700 "$OUT"
+umask 077
 
 red(){ printf '\033[31m%s\033[0m\n' "$*"; }
 grn(){ printf '\033[32m%s\033[0m\n' "$*"; }
 dim(){ printf '\033[2m%s\033[0m\n' "$*"; }
 die(){ red "Ошибка: $*"; exit 1; }
 
+mkdir -p "$OUT" && chmod 700 "$OUT" || die "не удалось защитить каталог ключей"
 [ -f "$CFG" ] || die "не найден $CFG — сервер ставили не скриптом из видео?"
 command -v python3 >/dev/null || die "нет python3"
 command -v xray >/dev/null || die "нет xray"
@@ -82,7 +83,7 @@ link() {  # link UUID PORT NAME [АДРЕС ПОДПИСЬ] — по умолч�
 }
 
 glink() {  # glink UUID NAME [АДРЕС ПОДПИСЬ] — ссылка на запасной вход gRPC (без Vision)
-  echo "vless://$1@${3:-$IP}:$GPORT?encryption=none&security=reality&sni=$DEST&fp=chrome&pbk=$PUB&sid=$SID&type=grpc&serviceName=$GSVC&mode=gun#$2-${4:-grpc}"
+  echo "vless://$1@${3:-$IP}:$GPORT?encryption=none&security=reality&sni=$DEST&fp=chrome&pbk=$PUB&sid=$SID&type=grpc&support-x25519mlkem768=true&serviceName=$GSVC&mode=gun#$2-${4:-grpc}"
 }
 
 bridges() {  # мосты: по строке «IP ПОРТ»
@@ -90,18 +91,62 @@ bridges() {  # мосты: по строке «IP ПОРТ»
   awk 'NF >= 2 && $1 ~ /^[0-9.]+$/ && $2 ~ /^[0-9]+$/ {print $1, $2}' "$BRIDGES"
 }
 
-apply() {  # проверить конфиг и перезапустить; при сбое откатить
-  if ! xray run -test -config "$CFG" >/dev/null 2>&1; then
-    cp "$BAK" "$CFG"; die "новый конфиг не прошёл проверку — вернул прежний, ничего не сломано"
-  fi
-  systemctl restart xray; sleep 2
-  if ! systemctl is-active --quiet xray; then
-    cp "$BAK" "$CFG"; systemctl restart xray
-    die "Xray не запустился с новым конфигом — вернул прежний. Лог: journalctl -u xray -n 30"
-  fi
+# Правила доступа к ключам для статического пользователя службы Xray.
+protect_config() {
+  python3 -I - "$CFG" "$1" <<'PY'
+import os, pwd, grp, stat, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+info = os.fstat(fd)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    sys.exit("Ожидался обычный файл настроек.")
+if sys.argv[2] == "existing":
+    if not info.st_mode & 0o007:
+        sys.exit(0)
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or "system.posix_acl_access" in os.listxattr(fd):
+        sys.exit("У файла нестандартные права доступа.")
+output = subprocess.check_output(["systemctl", "show", "--all", "xray.service", "-p", "LoadState",
+                                  "-p", "User", "-p", "Group", "-p", "DynamicUser"], text=True)
+unit = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+if unit.get("LoadState") != "loaded" or unit.get("DynamicUser") != "no" or "User" not in unit:
+    sys.exit("Не удалось определить пользователя Xray.")
+user, group = unit["User"] or "root", unit.get("Group", "")
+account = pwd.getpwuid(int(user)) if user.isdigit() else pwd.getpwnam(user)
+gid = int(group) if group.isdigit() else grp.getgrnam(group).gr_gid if group else account.pw_gid
+os.fchown(fd, 0, gid if account.pw_uid else 0)
+os.fchmod(fd, 0o640 if account.pw_uid else 0o600)
+PY
 }
 
-backup() { BAK="$OUT/config-$(date +%Y%m%d-%H%M%S).json"; cp "$CFG" "$BAK"; }
+backup() {
+  lock_devices
+  [ ! -L "$CFG" ] || die "файл настроек оказался символьной ссылкой"
+  BAK=$(mktemp "$OUT/config-$(date +%Y%m%d-%H%M%S)-XXXXXXXX.json") || die "не удалось создать резервную копию"
+  cp -- "$CFG" "$BAK" || die "не удалось сохранить резервную копию"
+  PENDING=$(mktemp "$(dirname "$CFG")/.svoy-vpn-XXXXXXXX.json") || die "не удалось создать временный файл"
+  trap 'rm -f -- "$PENDING"' EXIT
+  cp -- "$BAK" "$PENDING" || die "не удалось подготовить копию настроек"
+}
+
+commit_config() {
+  chown --reference="$CFG" "$PENDING" && chmod --reference="$CFG" "$PENDING" &&
+    mv -fT -- "$PENDING" "$CFG"
+}
+
+restart_xray() {
+  systemctl restart xray && sleep 2 && systemctl is-active --quiet xray
+}
+
+apply() {
+  xray run -test -config "$PENDING" >/dev/null 2>&1 || die "Xray отклонил новые настройки. Прежний файл сохранён."
+  cmp -s -- "$CFG" "$BAK" || die "настройки Xray изменились в процессе работы, повторите команду"
+  commit_config || die "не удалось заменить настройки Xray"
+  if ! restart_xray; then
+    PENDING=$(mktemp "$(dirname "$CFG")/.svoy-vpn-XXXXXXXX.json") &&
+      cp -- "$BAK" "$PENDING" && commit_config && restart_xray ||
+      die "не удалось восстановить Xray. Резервная копия в $BAK. Проверьте journalctl -u xray -n 30"
+    die "новые настройки не применились. Xray запущен с прежними настройками."
+  fi
+}
 
 show_qr() {  # show_qr TEXT NAME
   if ! command -v qrencode >/dev/null; then
@@ -130,7 +175,12 @@ PY
 }
 
 lock_devices() {
-  exec 8>>/run/vpn-setup.lock || die "не удалось открыть блокировку настроек"
+  local file=/run/vpn-setup.lock
+  if [[ /proc/$$/fd/9 -ef "$file" ]]; then
+    exec 8>&9 || die "не удалось унаследовать блокировку установщика"
+  elif [[ ! /proc/$$/fd/8 -ef "$file" ]]; then
+    exec 8>>"$file" || die "не удалось открыть блокировку настроек"
+  fi
   flock -n 8 || die "на сервере уже идёт обновление"
 }
 
@@ -147,8 +197,8 @@ cmd_add() {
     return
   fi
   load; backup
-  local id; id=$(xray uuid)
-  python3 - "$CFG" "$id" "$name" <<'PY'
+  local id; id=$(xray uuid) && [ -n "$id" ] || die "не удалось создать UUID"
+  python3 - "$PENDING" "$id" "$name" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, sys
 p, uid, name = sys.argv[1:4]
 c = json.load(open(p))
@@ -156,7 +206,8 @@ for i in c["inbounds"]:
     if i.get("protocol") == "vless":
         grpc = i.get("streamSettings", {}).get("network") == "grpc"   # Vision работает только поверх TCP
         i["settings"]["clients"].append({"id": uid, "flow": "" if grpc else "xtls-rprx-vision", "email": name})
-json.dump(c, open(p, "w"), indent=2)
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
   apply
   grn "Готово: выпущен ключ «$name»."
@@ -261,6 +312,7 @@ cmd_yaml() (
     reality-opts:
       public-key: \"$PUB\"
       short-id: \"$SID\"
+      support-x25519mlkem768: true
     grpc-opts:
       grpc-service-name: \"$GSVC\"
 
@@ -414,19 +466,27 @@ PY
 )
   [ "$left" -ge 1 ] || die "это последний ключ — без него к серверу не подключится никто. Сначала выпустите другой: vpn add ИМЯ"
   check_name "$name"
-  if [ -d /etc/svoy-vpn/v2/current ]; then
-    python3 -IB "$EXTRA" --inherited-lock revoke "$name" || die "Не удалось отозвать дополнительные входы. Удаление остановлено."
-  fi
   backup
-  python3 - "$CFG" "$name" <<'PY'
+  python3 - "$PENDING" "$name" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, sys
 p, name = sys.argv[1:3]
 c = json.load(open(p))
+deleted, retained = set(), set()
 for i in c["inbounds"]:
     if i.get("protocol") == "vless":
-        i["settings"]["clients"] = [u for u in i["settings"]["clients"] if u.get("email") != name]
-json.dump(c, open(p, "w"), indent=2)
+        clients = i["settings"]["clients"]
+        for u in clients:
+            (deleted if u.get("email") == name else retained).add(u["id"].lower())
+        i["settings"]["clients"] = [u for u in clients if u.get("email") != name]
+if not deleted or not retained or deleted & retained:
+    sys.exit("Проверьте список ключей. Не удалось однозначно отозвать UUID.")
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
+  if [ -d /etc/svoy-vpn/v2/current ]; then
+    python3 -IB "$EXTRA" --inherited-lock revoke "$name" || die "Не удалось отозвать дополнительные входы. Удаление остановлено."
+    dim "Дополнительные входы отозваны. Если дальше возникнет ошибка, проверьте основной ключ через vpn list."
+  fi
   apply
   rm -f "$OUT/$name.png" "$OUT/$name.yaml"
   if [ -d "$OUT/v2-$name" ] && [ ! -L "$OUT/v2-$name" ]; then
@@ -515,7 +575,7 @@ probe_dest() {  # те же требования, что в скрипте из 
 set_dest() {
   local d="$1"
   backup
-  python3 - "$CFG" "$d" <<'PY'
+  python3 - "$PENDING" "$d" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, sys
 p, d = sys.argv[1:3]
 c = json.load(open(p))
@@ -525,7 +585,8 @@ for i in c["inbounds"]:
     if "target" in r: r["target"] = f"{d}:443"
     else: r["dest"] = f"{d}:443"
     r["serverNames"] = [d]
-json.dump(c, open(p, "w"), indent=2)
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
   apply
   grn "Готово: сайт-прикрытие теперь $d."
@@ -607,7 +668,7 @@ PY
       ;;
     on|off)
       backup
-      python3 - "$CFG" "$mode" <<'PY'
+      python3 - "$PENDING" "$mode" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, sys
 p, mode = sys.argv[1:3]
 c = json.load(open(p))
@@ -620,7 +681,8 @@ if mode == "on":
     c["dns"] = {"servers": ["localhost", "https+local://1.1.1.1/dns-query"], "queryStrategy": "UseIPv4"}
     outs.append({"protocol": "dns", "tag": "dns-out"})
     rules.insert(0, {"type": "field", "port": "53", "outboundTag": "dns-out"})
-json.dump(c, open(p, "w"), indent=2)
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
       apply
       if [ "$mode" = on ]; then grn "Готово: сервер сам отвечает на DNS-запросы устройств. Ссылки и ключи менять не нужно."
@@ -823,7 +885,7 @@ cmd_grpc() {
         die "порт $port уже занят другой программой. Укажи другой: vpn grpc on 2053"
       fi
       backup
-      python3 - "$CFG" "$port" <<'PY'
+      python3 - "$PENDING" "$port" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, secrets, sys
 p, port = sys.argv[1], int(sys.argv[2])
 c = json.load(open(p))
@@ -845,7 +907,8 @@ c["inbounds"].append({
                        "grpcSettings": {"serviceName": secrets.token_hex(6)}},
     "sniffing": src.get("sniffing", {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}),
 })
-json.dump(c, open(p, "w"), indent=2)
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
       apply
       load
@@ -854,7 +917,7 @@ PY
       echo "Проверяю…"; grpc_tests || failed=1
       echo
       echo "Дальше:"
-      echo "  компьютер — запусти установщик ещё раз (есть мост — режим 2): новый профиль ляжет на рабочий стол;"
+      echo "  на компьютере открой start.cmd и обнови профили. Для базовой установки подойдёт пункт 3 в install.cmd."
       echo "  телефоны  — vpn yaml ИМЯ (FlClash) или vpn link ИМЯ (ссылка gRPC для Happ / v2rayNG)."
       dim "В новом профиле gRPC идёт первым, обычный протокол — запасным. Выключить: vpn grpc off"
       return "$failed"
@@ -862,12 +925,13 @@ PY
     off)
       [ -n "$GPORT" ] || { echo "Запасной транспорт gRPC и так выключен."; return 0; }
       backup
-      python3 - "$CFG" <<'PY'
+      python3 - "$PENDING" <<'PY' || die "не удалось подготовить настройки Xray"
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
 c["inbounds"] = [i for i in c["inbounds"] if i.get("streamSettings", {}).get("network") != "grpc"]
-json.dump(c, open(p, "w"), indent=2)
+with open(p, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
       apply
       ufw_port delete "$GPORT"
@@ -954,6 +1018,7 @@ vpn — ключи для твоего VLESS-сервера
   vpn extra revoke ИМЯ     отозвать только дополнительные входы ключа
   vpn extra off            отключить дополнительные службы для всех и удалить их ключи
 
+  vpn protect-config    ограничить доступ к стандартному файлу Xray с правами 0644
   vpn version           версия «Свой VPN» на этом сервере
 
 Имена — латиницей: phone, phone-mama, laptop, ipad…
@@ -969,6 +1034,7 @@ case "${1:-help}" in
       status|off|revoke) python3 -IB "$EXTRA" "${2:-status}" "${3:-}" ;;
       *) die "Команды дополнительных входов — vpn help" ;;
     esac ;;
+  protect-config) protect_config "${2:-existing}" ;;
   status) cmd_status ;;
   list|ls) cmd_list ;;
   add) cmd_add "${2:-}" ;;

@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 
 # ---------- настройки (можно переопределить переменными окружения) ----------
-XRAY_VERSION="${XRAY_VERSION:-v26.3.27}"   # проверено с Mihomo 1.19.33, TCP и gRPC
+XRAY_VERSION="${XRAY_VERSION:-v26.3.27}"   # проверено с Mihomo 1.19.33 и 1.19.34, TCP и gRPC
 # официальный установщик XTLS/Xray-install — закреплён на проверенном коммите и сверяется по SHA-256
 XRAY_INSTALL_COMMIT="${XRAY_INSTALL_COMMIT:-e741a4f56d368afbb9e5be3361b40c4552d3710d}"
 XRAY_INSTALL_SHA256="${XRAY_INSTALL_SHA256:-7f70c95f6b418da8b4f4883343d602964915e28748993870fd554383afdbe555}"
@@ -41,7 +41,7 @@ say(){  printf '    %s\n' "$*" >&2; }
 ok(){   printf "    ${C2}✓${C0} %s\n" "$*" >&2; }
 warn(){ printf "    ${C3}!${C0} %s\n" "$*" >&2; }
 die(){  printf "\n${C4}✗ %s${C0}\n" "$*" >&2; exit 1; }
-trap 'die "Сбой в строке $LINENO: $BASH_COMMAND"' ERR
+trap 'die "Сбой установки в строке $LINENO"' ERR
 trap '' HUP   # обрыв SSH не должен прерывать установку на середине
 
 # две установки одновременно (например, повтор после обрыва связи) — вторая ждёт первую
@@ -266,9 +266,12 @@ step 6/8 "Настройка Xray"
 [ -f "$CFG" ] && cp "$CFG" "$OUT/config-before-setup-$(date +%Y%m%d-%H%M%S).json"
 mkdir -p "$LOGDIR"
 NEW_UUID=$(xray uuid)
-python3 - "$CFG" "$MODE" "$PRIV" "$SIDS_JSON" "$DEST" "$PORTS_USE" "$PC_KEY" "$NEW_UUID" "$LOGDIR" "$OLD_DEST" "$OLD_NAMES_JSON" "$GRPC_KEEP" <<'PY'
+PENDING=$(mktemp "$(dirname "$CFG")/.svoy-vpn-XXXXXXXX.json")
+trap 'rm -f -- "$PENDING"' EXIT
+VPN_SECRET="$PRIV" python3 - "$CFG" "$MODE" "$PENDING" "$SIDS_JSON" "$DEST" "$PORTS_USE" "$PC_KEY" "$NEW_UUID" "$LOGDIR" "$OLD_DEST" "$OLD_NAMES_JSON" "$GRPC_KEEP" <<'PY'
 import json, sys, os
-cfg, mode, priv, sids_json, dest, ports, pc_key, new_uuid, logdir, old_dest, old_names_json, grpc_keep = sys.argv[1:13]
+priv = os.environ["VPN_SECRET"]
+cfg, mode, tmp, sids_json, dest, ports, pc_key, new_uuid, logdir, old_dest, old_names_json, grpc_keep = sys.argv[1:13]
 sids = json.loads(sids_json)
 names = json.loads(old_names_json) if dest == old_dest and old_names_json != "[]" else [dest]
 if dest not in names: names.insert(0, dest)
@@ -328,15 +331,14 @@ c = {
         {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"},
     ]},
 }
-tmp = cfg + ".new.json"   # Xray определяет формат по расширению
-json.dump(c, open(tmp, "w"), indent=2)
-os.chmod(tmp, 0o644)
+with open(tmp, "w") as stream:
+    json.dump(c, stream, indent=2)
 PY
-if ! xray run -test -config "$CFG.new.json" >/dev/null 2>&1; then
-  { xray run -test -config "$CFG.new.json" 2>&1 | tail -5 >&2; } || true
-  rm -f "$CFG.new.json"; die "Новый конфиг не прошёл проверку Xray — прежний оставлен без изменений."
+if ! xray run -test -config "$PENDING" >/dev/null 2>&1; then
+  die "Новый конфиг не прошёл проверку Xray. Прежний файл сохранён."
 fi
-mv "$CFG.new.json" "$CFG"
+VPN_CONFIG="$PENDING" vpn protect-config staged >&2 || die "Не удалось задать права для службы Xray."
+mv -fT -- "$PENDING" "$CFG"
 chown -R nobody:nogroup "$LOGDIR" 2>/dev/null || true
 systemctl enable xray >/dev/null 2>&1 || true
 systemctl restart xray; sleep 2

@@ -1,7 +1,16 @@
 ﻿# Offline Windows PowerShell 5.1 tests. The only child process is a local Python 3 interpreter.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$source = [IO.File]::ReadAllText((Join-Path $root 'tools\session.ps1.in'))
+# Test the code actually shipped in the archive, including from an extraction without build templates.
+$installer = [IO.File]::ReadAllText((Join-Path $root 'upgrade.ps1'))
+$start = $installer.IndexOf('function Read-ProfileNumber(')
+$end = $installer.IndexOf('function Save-Profiles(', $start)
+$source = $installer.Substring($start,$end-$start)
+$template = Join-Path $root 'tools\session.ps1.in'
+if ((Test-Path -LiteralPath $template) -and
+    ($source.Replace([string][char]13,'').TrimEnd() -cne [IO.File]::ReadAllText($template).Replace([string][char]13,'').TrimEnd())) {
+    throw 'Embedded session differs from the template'
+}
 . ([scriptblock]::Create($source))
 $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $answers = [Collections.Generic.Queue[string]]::new()

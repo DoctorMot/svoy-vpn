@@ -8,12 +8,12 @@ param(
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $Utf8 = [Text.UTF8Encoding]::new($false,$true)
-$version = '2.1.0'
+$version = '2.1.1'
 $expected = @{
-    'vpn'='c04d11447bb0b4cef2b0c1889f0ae8c048c10d9455860299eb066bd11327fba6'
+    'vpn'='ea445652fd733fce229d5f1da9560a2da655f0a3b5f9fe9e725300c6da426b97'
     'transports.py'='2d04e11ea5361dbd6e9f187aed8609d41e61356b195c09ddcafd63abb718c284'
-    'profiles.py'='9f588ba562de2df9bcaff294cfa8c59eabf9afba12717d4e481b0de573233c8b'
-    'upgrade.py'='0982bae4064573a33193f3e9683e4a196968187c34aebea03b1ca1739ef41350'
+    'profiles.py'='ed3a7bdcee7eda3514ce5480329c4f5cbd8a08b948631d2aab5cea94a9ab926f'
+    'upgrade.py'='53cd6cd80476b19cc474d5b7b88adc0ab6a9127dbfd388b3446bb803da42d95d'
 }
 
 function Read-Bundle {
@@ -193,7 +193,7 @@ function Invoke-V2 {
     Write-Host "Свой VPN $version. Устройства и профили" -ForegroundColor Cyan
     if ($Download) { $answer = '2' }
     else {
-        Write-Host '1  Обновить все устройства и проверить VPN на этом ПК'
+        Write-Host '1  Обновить сервер для всех устройств и проверить VPN на этом ПК'
         Write-Host '2  Скачать профили одного устройства по номеру'
         Write-Host '3  Проверить локальный YAML без SSH'
         Write-Host '4  Отключить дополнительные входы у всех'
@@ -223,7 +223,7 @@ function Invoke-V2 {
         Write-Host 'Выйди из Clash Verge через трей и отключи другие VPN до конца проверки.'
         Write-Host 'Дополнительные входы получат все ключи Xray, кроме отозванных в 2.1. Старые ссылки сохранятся.'
         Write-Host 'Версия 2.0 не запоминала отзыв отдельных входов. Для выборочного доступа используй пункт 6.'
-        Write-Host 'На ПК скачается только комплект clash, единственного устройства или выбранного номера.'
+        Write-Host 'На ПК скачается один комплект. Импортируй новый YAML на каждом устройстве. Для скачивания без обновления выбери пункт 2.'
     } elseif ($action -eq 'new') {
         Write-Host 'Устройство получит отдельный ключ. Во время перезапуска Xray соединения кратко прервутся.'
         $key = (Read-Host 'Имя нового устройства латиницей или Enter для автоматического имени').Trim()
@@ -260,7 +260,7 @@ function Invoke-V2 {
     } finally {
         if ($selected -and (Test-Path -LiteralPath (Join-Path $dir "$selected.yaml") -PathType Leaf)) {
             $chosen = Join-Path $dir "$selected.yaml"
-            Write-Host "Для Clash выбери $selected.yaml. Через этот вход обе проверки прошли в каждом раунде." -ForegroundColor Green
+            Write-Host "Для Clash выбери $selected.yaml. Обе короткие проверки прошли в каждом раунде, затем удалось скачать 64 КиБ." -ForegroundColor Green
         } else {
             $chosen = $all
             if ($action -eq 'sync') {

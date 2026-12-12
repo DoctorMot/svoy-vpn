@@ -88,28 +88,105 @@ try {
     Assert-Check ($cfg.proxies[5].'reality-opts'.'support-x25519mlkem768' -eq $true) 'inline MLKEM'
     Assert-Check ($cfg.proxies[0].fingerprint -eq $pin -and $cfg.proxies[1].alpn[0] -eq 'h3') 'pin and alpn'
     Assert-Check ($json -notmatch 'untrusted|MATCH,DIRECT|skip-cert-verify') 'test isolation'
-    $script:results = @()
-    $script:tcpPorts = @()
-    $script:tlsPorts = @()
-    function Write-Result([string]$Line) { $script:results += $Line }
-    function Test-Socket($Address,$Port) { $script:tcpPorts += $Port; 'OK' }
+    function Write-Result([string]$Line) { $session.log.Add($Line) }
+    function Test-Socket($Address,$Port) { $session.tcp++; 'OK' }
     function Start-Sleep { }
-    function Test-WebRequest($Url,$Port,$ExpectedIP,$TlsProbe) {
-        if ($TlsProbe) { $script:tlsPorts += $TlsProbe.port }
-        $status = if ($Url -like '*ipify*') { 'VPN-IP' } else { 'OK' }
-        [pscustomobject]@{Result=$status; Port=1234; Meta='test'}
+    # Stub only curl so all request construction and response parsing runs as on Windows.
+    function Invoke-ProbeCurl([string[]]$Options, [string]$Url) {
+        $port = 0
+        $connect = '000'
+        if ($Options -contains '--proxy') {
+            $endpoint = [uri]$Options[([array]::IndexOf($Options,'--proxy') + 1)]
+            Assert-Check ($endpoint.Host -ceq '127.0.0.1' -and $endpoint.Scheme -ceq 'http') 'local proxy'
+            $port = $endpoint.Port
+            $connect = '200'
+        } else {
+            Assert-Check ($Options -contains '*') 'no external proxy on direct probes'
+        }
+        $body = $key
+        $http = 200
+        $code = 0
+        $tail = ''
+        if ($Url -ceq 'https://speed.cloudflare.com/__down?bytes=65536') {
+            $session.downloads += $port
+            $argsText = $Options -join ' '
+            Assert-Check ($argsText.StartsWith('-q ') -and $argsText.Contains('--max-time 10 ') -and
+                $argsText.Contains('--max-filesize 65536 ') -and $argsText.Contains('--output NUL') -and
+                $argsText.Contains('%{size_download}') -and $argsText.Contains('--max-redirs 0 ') -and
+                $argsText -cnotmatch '--insecure|--location| -[kL]\b') 'bounded HTTPS download'
+            $tail = ':65536'
+            switch ($session.failures[$port]) {
+                'partial' { $tail = ':16384' }
+                'redirect' { $http = 302 }
+                'timeout' { $code = 28 }
+                'invalid' { $tail = ':' + $key }
+            }
+        } elseif ($Options -contains '--connect-to') {
+            $session.tls++
+        } elseif ($Url -ceq 'https://api.ipify.org') {
+            $body = if ($port -or $session.tunnel) { $ip } else { '192.0.2.123' }
+        } elseif ($Url -ceq 'https://www.gstatic.com/generate_204') {
+            $http = 204
+            if ($session.miss -eq $port) { $http = 403; $session.miss = -1 }
+        } else { throw 'Unexpected probe' }
+        $line = "SV:${http}:${connect}:1234:0.010:0.020:0.030$tail"
+        [pscustomobject]@{ Lines=@($body,$line); Code=$code }
     }
-    $core = @{HasExited=$false}
-    $requests = New-Object 'System.Collections.Generic.List[object]'
-    $chosen = $null
-    $Suggested = [ref]$chosen
-    Invoke-Checks $tests $ip
-    Assert-Check ($chosen -ceq 'HY2-443') 'recommend a passing node, not AUTO'
-    Write-Details "[TCP] 127.0.0.1:1234 --> $key using AUTO[node-1]" $requests
-    $report = $results -join ' '
-    Assert-Check ($requests.Count -eq 36 -and $tcpPorts.Count -eq 12 -and $tlsPorts.Count -eq 4) 'TCP vs QUIC, TLS only for REALITY'
-    Assert-Check ($report -notmatch "$ip|$pin|$uid|$key" -and $report.Contains('HY2-443 | QUIC/UDP')) 'summary privacy'
-    Write-Host 'OK: Windows profile compatibility, node isolation, protocol tests and redacted summaries'
+    function Invoke-Scenario([hashtable]$Failures=@{}, [int]$Miss=-1, [switch]$Tunnel, [switch]$Single) {
+        if ($Single) {
+            $nodes = @($nodes[0])
+            $tests = @($auto) + $nodes
+        }
+        $session = @{ log=[Collections.Generic.List[string]]::new(); downloads=@(); tcp=0; tls=0
+                      failures=$Failures; miss=$Miss; tunnel=$Tunnel }
+        $core = @{HasExited=$false}
+        $requests = [Collections.Generic.List[object]]::new()
+        $chosen = 'previous'
+        $Suggested = [ref]$chosen
+        Invoke-Checks $tests $ip
+        Write-Details "[TCP] 127.0.0.1:1234 --> $key using AUTO[node-1]" $requests
+        $report = $session.log -join ' '
+        Assert-Check ($report -notmatch "$ip|192\.0\.2\.123|$pin|$uid|$key" -and
+            $report.Contains('HY2-443 | QUIC/UDP')) 'summary privacy'
+        if ($Single) {
+            Assert-Check ($session.tcp -eq 0 -and $session.tls -eq 0) 'QUIC only'
+            $rounds = 3
+        } else {
+            Assert-Check ($session.tcp -eq 12 -and $session.tls -eq 4) 'TCP vs QUIC, TLS only for REALITY'
+            $rounds = 2
+        }
+        $shortCount = $tests.Count * $rounds * 2
+        Assert-Check ($requests.Count -eq $shortCount + ($session.downloads.Count - 1)) 'include all proxied requests'
+        Assert-Check ($session.downloads -notcontains $auto.LocalPort -and
+            @($session.downloads | Where-Object { $_ -eq 0 }).Count -eq 1) 'one control, no AUTO download'
+        return [pscustomobject]@{ Suggested=$chosen; Log=$report; Downloads=$session.downloads }
+    }
+
+    $normal = Invoke-Scenario
+    Assert-Check ($normal.Suggested -ceq 'HY2-443' -and $normal.Log.Contains('байт=65536/65536')) 'full result'
+    Assert-Check (($normal.Downloads -join ',') -ceq ((@(0) + $nodes.LocalPort) -join ',')) 'one download per passing node'
+    $single = Invoke-Scenario -Single
+    Assert-Check ($single.Suggested -ceq 'HY2-443' -and $single.Downloads.Count -eq 2) 'one download after three rounds'
+    $already = Invoke-Scenario -Tunnel
+    Assert-Check ($null -eq $already.Suggested -and $already.Log.Contains('Выключи TUN')) 'no suggestion with TUN'
+    $first = $nodes[0].LocalPort
+    $unstable = Invoke-Scenario -Miss $first
+    Assert-Check ($unstable.Suggested -ceq 'TUIC-8443' -and $unstable.Downloads -notcontains $first) 'skip unstable node'
+    $fail = @{}
+    $fail[$first] = 'partial'
+    $next = Invoke-Scenario -Failures $fail
+    Assert-Check ($next.Suggested -ceq 'TUIC-8443' -and $next.Log.Contains('байт=16384/65536')) 'skip short-only first node'
+    $fail.Clear()
+    $fail[0] = 'timeout'
+    Assert-Check ((Invoke-Scenario -Failures $fail).Suggested -ceq 'HY2-443') 'direct control can fail independently'
+    foreach ($node in $nodes) { $fail[$node.LocalPort] = 'partial' }
+    $fail[$first] = 'redirect'
+    $fail[$nodes[1].LocalPort] = 'timeout'
+    $fail[$nodes[2].LocalPort] = 'invalid'
+    $short = Invoke-Scenario -Failures $fail
+    Assert-Check ($null -eq $short.Suggested -and $short.Log.Contains('Только короткие проверки') -and
+        $short.Log.Contains('HTTP-302') -and $short.Log.Contains('timeout')) 'no suggestion for incomplete probes'
+    Write-Host 'OK: profile compatibility, node isolation, bounded downloads, selection and redacted summaries'
 } finally {
     Remove-Item -LiteralPath $fixture -Force
 }

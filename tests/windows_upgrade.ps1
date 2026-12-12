@@ -35,6 +35,29 @@ try {
         try { $null = Save-Profiles (Packet $bad) } catch { $rejected = $true }
         if (-not $rejected) { throw 'Invalid download accepted' }
     }
+    # Only the legacy export block, with synthetic input and no prompt/SSH.
+    $installer = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
+    $a = $installer.IndexOf('$files = [regex]::Matches($raw,')
+    $b = $installer.IndexOf('Cleanup   #', $a)
+    $export = [scriptblock]::Create($installer.Substring($a,$b-$a))
+    function Get-ProfileDir { return $tmp }
+    function Cleanup {}
+    $Mode = 'direct'
+    $raw = '===VPN-FILE vpn-clash.yaml===b2s====VPN-END==='
+    & $export
+    if ([IO.File]::ReadAllText((Join-Path $tmp 'vpn-clash.yaml')) -cne 'ok') { throw 'Legacy profile content' }
+    foreach ($invalid in @('wrong.cmd','vpn-other.yaml','..')) {
+        $raw = "===VPN-FILE $invalid===b2s====VPN-END==="
+        $rejected = $false
+        try { & $export } catch { $rejected = $_.Exception.Message -like '*неожиданный набор*' }
+        if (-not $rejected) { throw 'Legacy filename accepted' }
+    }
+    $Mode = 'refresh'
+    $keyName = 'pc'
+    $Server = '192.0.2.1'
+    $raw = '===VPN-FILE vpn-pc.yaml===b2s====VPN-END==='
+    & $export
+    if (-not (Test-Path -LiteralPath "$tmp\vpn-pc-192.0.2.1.yaml")) { throw 'Legacy refresh name' }
     Write-Host 'OK: upgrade manifest, SSH payload, UTF-8 export, unsafe names rejected'
 } finally {
     $env:LOCALAPPDATA = $old

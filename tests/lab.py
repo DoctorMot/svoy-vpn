@@ -36,6 +36,13 @@ class Origin(BaseHTTPRequestHandler):
         super().setup()
 
     def do_GET(self):
+        if self.path == "/download":
+            body = bytes(range(256)) * 256
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -92,6 +99,73 @@ def stop(proc):
     if proc.poll() is None:
         proc.kill()
     proc.wait()
+
+
+def udp_delivered(port):
+    """Observe the destination itself. A timeout at the client cannot prove privacy."""
+    with socket.socket(type=socket.SOCK_DGRAM) as target, socket.socket(type=socket.SOCK_DGRAM) as sender:
+        target.bind((ORIGIN, 0))
+        target.settimeout(2)
+        sender.bind((HOST, 0))
+        with socket.create_connection((HOST, port), timeout=3) as control:
+            control.sendall(b"\x05\x01\x00")
+            if control.recv(2, socket.MSG_WAITALL) != b"\x05\x00":
+                raise RuntimeError("SOCKS negotiation")
+            # SOCKS5 UDP ASSOCIATE, with the sender's IPv4 address and port.
+            control.sendall(b"\x05\x03\x00\x01" + socket.inet_aton(HOST)
+                            + sender.getsockname()[1].to_bytes(2, "big"))
+            reply = control.recv(10, socket.MSG_WAITALL)
+            if len(reply) != 10 or reply[:4] != b"\x05\x00\x00\x01":
+                raise RuntimeError("SOCKS UDP associate")
+            payload = secrets.token_bytes(32)
+            packet = (b"\x00\x00\x00\x01" + socket.inet_aton(ORIGIN)
+                      + target.getsockname()[1].to_bytes(2, "big") + payload)
+            sender.sendto(packet, (HOST, int.from_bytes(reply[-2:], "big")))
+            try:
+                received = target.recv(256)
+            except socket.timeout:
+                return False
+            if received != payload:
+                raise RuntimeError("unexpected datagram")
+            return True
+
+
+def check_udp(files, mihomo):
+    """Use real rules and groups. Dedicated listeners in mihomo_lab bypass routing."""
+    from mihomo_lab import probe, wait_ready
+    port = 17892  # Only this test runs in the isolated network namespace.
+    url = os.environ["SELFTEST_URL"]
+    ca = os.environ["CURL_CA_BUNDLE"]
+    env = {"PATH": os.environ["PATH"], "SSL_CERT_FILE": ca}
+    for profile, mode, choice, expected in [
+        ("ALL", "rule", "HY2-443", True),
+        ("ALL", "rule", "SS-8388", False),
+        ("SS-8388", "rule", "SS-8388", False),
+        ("SS-8388", "global", "SS-8388", False),
+        ("ALL", "rule", "DIRECT", True),
+    ]:
+        config = yaml.safe_load(files[profile + ".yaml"])
+        config.update({"mode": mode, "mixed-port": port})
+        for group in config["proxy-groups"]:
+            if group["name"] == "PROXY":
+                # Set the initial selection without enabling an external controller.
+                group["proxies"].remove(choice)
+                group["proxies"].insert(0, choice)
+            if group["type"] == "fallback":
+                group["url"] = url
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            core = subprocess.Popen([mihomo, "-d", work, "-f", "-"], cwd=work, env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            stack.callback(stop, core)
+            with core.stdin:
+                core.stdin.write(json.dumps(config).encode())
+            wait_ready(core, [("mixed", port, False)])
+            if (probe(url, ca, env, port) != (0, True) or udp_delivered(port) != expected
+                    or core.poll() is not None):
+                raise RuntimeError("UDP routing")
+            print(profile, mode, choice, "HTTPS-204 and UDP",
+                  "delivered" if expected else "blocked", "PASS", flush=True)
 
 
 def bundle(work, stack, xray, sing_box, mihomo):
@@ -155,6 +229,10 @@ def bundle(work, stack, xray, sing_box, mihomo):
     tcp = [n for n in nodes if n["type"] == "vless" and n["network"] == "tcp"]
     if sum(bool(n["reality-opts"].get("support-x25519mlkem768")) for n in tcp) != 1:
         raise ValueError("missing independent TCP compatibility variant")
+    grpc = next(n for n in nodes if n.get("network") == "grpc")
+    link = next(line for line in files["links.txt"].splitlines() if "type=grpc" in line)
+    if not grpc["reality-opts"].get("support-x25519mlkem768") or "support-x25519mlkem768=true" not in link:
+        raise ValueError("gRPC export mismatch")
     for node in nodes:
         if node["type"] in ("hysteria2", "tuic", "anytls") and not node.get("fingerprint"):
             raise ValueError("missing certificate pin")
@@ -175,12 +253,13 @@ def bundle(work, stack, xray, sing_box, mihomo):
     time.sleep(2)
     if any(p.poll() is not None for p in procs):
         raise RuntimeError("service startup")
+    check_udp(files, mihomo)
     print("Previous device, original profile", flush=True)
-    subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", old_profile, mihomo],
+    subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", old_profile, mihomo, "--download"],
                    check=True, timeout=150)
     print("New device, automatic name", flush=True)
     return subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", combined, mihomo,
-                           "--pins"], timeout=150).returncode
+                           "--pins", "--download"], timeout=150).returncode
 
 
 def main():

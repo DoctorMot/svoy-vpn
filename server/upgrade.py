@@ -455,19 +455,32 @@ def activate(folder, nextdir, xray, binary, *, new_base=None, revoked=None, orig
 
 
 def disable():
-    if not ACTIVE.exists():
+    installed = [s for s in SERVICES if (SYSTEM / s).is_file()]
+    if not ACTIVE.exists() and not installed:
         tell("Дополнительные входы не установлены.")
         return
     check_units()
-    run("systemctl", "disable", "--now", *SERVICES, timeout=75)
+    # An interrupted off can leave the state directory but no unit files.
+    # A deleted unit can still be active until systemd has stopped its process.
+    if installed:
+        run("systemctl", "disable", "--now", *installed, timeout=75)
+    for s in SERVICES:
+        if s not in installed and active(s):
+            run("systemctl", "stop", s, timeout=75)
     if any(active(s) for s in SERVICES):
         raise Problem("Не удалось остановить дополнительные входы.")
     firewall(False)
     for s in SERVICES:
+        if s not in installed:
+            # disable --now could not clean up an already missing unit.
+            link = SYSTEM / "multi-user.target.wants" / s
+            if link.is_symlink() and link.resolve() == SYSTEM / s:
+                link.unlink()
         (SYSTEM / s).unlink(missing_ok=True)
     run("systemctl", "daemon-reload")
     # Only this tool's credentials. The original Xray and its keys are untouched.
-    shutil.rmtree(ACTIVE)
+    if ACTIVE.exists():
+        shutil.rmtree(ACTIVE)
     tell("Дополнительные входы отключены. Основной Xray и его ключи сохранены.")
 
 
@@ -486,14 +499,12 @@ def generate(action, user, server):
         raise Problem("Нужно имя отзываемого ключа.")
     meta = metadata()
     previous = meta.get("ids", {})
-    if action == "revoke" and user not in previous:
-        return {}
     if action != "revoke":
         validate_install(need_space=action != "profile")
     original = BASE.read_bytes()
     config = json.loads(original)
     keys = ids(config)
-    if not keys:
+    if not keys and action != "revoke":
         raise Problem("Не найден ни один именованный ключ VLESS с REALITY.")
     members = {n: uid for n, uid in previous.items() if keys.get(n) == uid}
     excluded = revoked_ids()
@@ -516,17 +527,33 @@ def generate(action, user, server):
     elif action == "profile":
         if not members:
             raise Problem("Сначала подключи дополнительные входы через пункт 1.")
+        if any(not (SYSTEM / s).is_file() or not active(s) for s in SERVICES):
+            raise Problem("Дополнительные службы остановлены или удалены. Повтори установку или заверши отключение.")
         user = user or choose(members)
         if user not in members:
             raise Problem("Сначала подключи дополнительные входы для этого ключа.")
     elif action == "revoke":
-        updated.add(token(previous[user]))
-        members.pop(user, None)
-        if not members:
-            check_units()
-            # Record the exclusion before shutdown, even if this is the last device.
-            save(STATE / "revoked.json", json.dumps(sorted(updated)))
-            disable()
+        # A device can be excluded before its first sync or after off. If a
+        # key was replaced manually also retire the previously deployed UUID.
+        # Match vpn del, which also accepts a remaining gRPC-only device.
+        targets = {token(client["id"]) for entry in config["inbounds"]
+                   if entry.get("protocol") == "vless"
+                   for client in entry["settings"]["clients"] if client.get("email") == user}
+        if user in previous:
+            targets.add(token(previous[user]))
+        if not targets:
+            raise Problem("Имя ключа не найдено. Для списка выполни vpn list на сервере.")
+        updated.update(targets)
+        deployed = any(token(uid) in targets for uid in previous.values())
+        members = {n: uid for n, uid in members.items() if token(uid) not in targets}
+        if not deployed or not members:
+            if deployed:
+                check_units()
+            if updated != excluded:
+                STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+                save(STATE / "revoked.json", json.dumps(sorted(updated)))
+            if deployed:
+                disable()
             return {}
     elif action == "new":
         user = add_device(config, user)
@@ -579,6 +606,13 @@ def generate(action, user, server):
         files = profiles.render(template, transports.nodes(state, user, ip), path) if template else {}
         activate(folder, nextdir, xray, binary, new_base=new_base, original=original,
                  revoked=updated if updated != excluded else None)
+        # Older installations wrote the private key to a world-readable file.
+        # Avoid touching custom permissions or reporting a failed install after commit.
+        try:
+            if BASE.stat().st_mode & 0o007:
+                run("bash", HELPER, "protect-config")
+        except (Problem, OSError, subprocess.SubprocessError):
+            tell("Проверь права на config.json. Команда vpn protect-config ограничит доступ к файлу Xray.")
         if files:
             tell(f"Готов комплект «{user}». Дополнительные входы доступны для {len(members)} устройств.")
         return files

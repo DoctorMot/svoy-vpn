@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
 
 import yaml
 
@@ -84,6 +84,14 @@ def probe(url, ca, env, port=None):
     return result.returncode, result.stdout == b"204"
 
 
+def download(url, ca, env, port):
+    result = subprocess.run(["curl", "-q", "--silent", "--max-time", "9", "--cacert", str(ca),
+                             "--max-filesize", "65536", "--proxy", "http://127.0.0.1:%d" % port,
+                             "--noproxy", "", "--write-out", "%{http_code}", urljoin(url, "/download")],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)
+    return result.returncode == 0 and result.stdout == bytes(range(256)) * 256 + b"200"
+
+
 def wait_ready(core, tests):
     deadline = time.monotonic() + 3
     for _, port, _ in tests:
@@ -126,8 +134,11 @@ def run(args):
                         raise RuntimeError("Mihomo exited")
                     code, success = probe(url, ca, env, port)
                     ok = (code != 0 and not success) if negative else (code == 0 and success)
-                    passed &= ok and core.poll() is None
                     kind = "negative-pin" if negative else "HTTPS-204"
+                    if args.download and not negative:
+                        ok = ok and download(url, ca, env, port)
+                        kind += "+64KiB"
+                    passed &= ok and core.poll() is None
                     print(number, label, kind, "PASS" if ok else "FAIL", "curl=%d" % code)
         finally:
             if core.poll() is None:
@@ -141,6 +152,7 @@ if __name__ == "__main__":
     parser.add_argument("profile", type=Path)
     parser.add_argument("mihomo", type=Path)
     parser.add_argument("--repeat", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--download", action="store_true", help="compare all bytes of the synthetic 64 KiB response")
     parser.add_argument("--pins", action="store_true", help="also test modified certificate pins")
     try:
         sys.exit(run(parser.parse_args()))

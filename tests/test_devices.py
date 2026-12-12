@@ -212,6 +212,56 @@ class Devices(unittest.TestCase):
         self.assert_personal(u.generate("sync", "", SERVER), "two")
         self.assert_members({"two": self.env.clients["two"]})
 
+    def test_revoke_before_first_sync_records_exclusion_without_installing(self):
+        base = u.BASE.read_bytes()
+        u.generate("revoke", "two", "")
+        self.assertFalse(u.ACTIVE.exists())
+        self.assertEqual(self.env.running, {lab.BASE_SERVICE})
+        u.run.assert_not_called()
+        u.download.assert_not_called()
+        u.firewall.assert_not_called()
+        record = u.STATE / "revoked.json"
+        self.assertNotIn(self.env.clients["two"], record.read_text())
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assert_personal(u.generate("sync", "", SERVER), "one")
+        self.assert_members({"one": self.env.clients["one"]})
+        self.assertEqual(u.BASE.read_bytes(), base)
+
+    def test_revoke_unenrolled_device_and_after_off(self):
+        u.generate("install", "one", SERVER)
+        u.run.reset_mock()
+        u.generate("revoke", "two", "")
+        u.run.assert_not_called()
+        self.assert_personal(u.generate("sync", "", SERVER), "one")
+        self.assert_members({"one": self.env.clients["one"]})
+        u.generate("off", "", "")
+        u.generate("revoke", "one", "")
+        with self.assertRaises(u.Problem):
+            u.generate("sync", "", SERVER)
+        self.assert_personal(u.generate("install", "two", SERVER), "two")
+        self.assert_members({"two": self.env.clients["two"]})
+
+    def test_revoke_unknown_name_is_not_success(self):
+        before = self.env.snapshot()
+        with self.assertRaises(u.Problem):
+            u.generate("revoke", "typo", "")
+        self.assertEqual(before, self.env.snapshot())
+        u.run.assert_not_called()
+
+    def test_revoke_accepts_a_base_device_remaining_only_on_grpc(self):
+        u.generate("install", "one", SERVER)
+        config = json.loads(u.BASE.read_text())
+        tcp = config["inbounds"][0]
+        grpc = json.loads(json.dumps(tcp))
+        grpc["streamSettings"]["network"] = "grpc"
+        config["inbounds"].append(grpc)
+        tcp["settings"]["clients"].pop()
+        u.BASE.write_text(json.dumps(config))
+        u.generate("revoke", "two", "")
+        self.env.write_base()
+        self.assert_personal(u.generate("sync", "", SERVER), "one")
+        self.assert_members({"one": self.env.clients["one"]})
+
     def test_no_automatic_reactivation_after_revoking_everyone(self):
         u.generate("sync", "one", SERVER)
         for name in self.env.clients:

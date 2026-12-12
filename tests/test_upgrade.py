@@ -130,6 +130,24 @@ class Upgrade(unittest.TestCase):
         return {p.relative_to(self.root): (p.read_bytes(), p.stat().st_mode & 0o777)
                 for p in self.root.rglob("*") if p.is_file() and u.SOURCE not in p.parents}
 
+    def test_restrict_existing_config_only_after_success(self):
+        def simulate(program, operation, *args, **kwargs):
+            if program == "bash":
+                self.assertEqual((operation, *args), (u.HELPER, "protect-config"))
+                self.assertEqual(u.HELPER.read_text(), NEW)
+                self.assertEqual(self.running, {BASE_SERVICE, *u.SERVICES})
+                u.BASE.chmod(0o640)
+                return
+            return self.run_command(program, operation, *args, **kwargs)
+
+        u.run.side_effect = simulate
+        u.BASE.chmod(0o644)
+        u.generate("sync", "one", SERVER)
+        self.assertEqual(u.BASE.stat().st_mode & 0o777, 0o640)
+        u.run.reset_mock()
+        u.generate("profile", "one", SERVER)
+        self.assertNotIn(call("bash", u.HELPER, "protect-config"), u.run.call_args_list)
+
     def test_install_credentials_and_permissions(self):
         base = u.BASE.read_bytes()
         files = u.generate("install", "one", SERVER)
@@ -223,6 +241,56 @@ class Upgrade(unittest.TestCase):
         self.assertIn(u.XH + " — выключена", output)
         self.assertIn("1", output)
         self.assertNotIn(self.clients["one"], output)
+        self.assertEqual(before, self.snapshot())
+
+    def test_missing_unit_blocks_profile_even_when_still_running(self):
+        u.generate("install", "one", SERVER)
+        link = u.SYSTEM / "multi-user.target.wants" / u.XH
+        link.parent.mkdir()
+        link.symlink_to("../" + u.XH)
+        (u.SYSTEM / u.XH).unlink()
+        before = self.snapshot()
+        u.base_profile.reset_mock()
+        with self.assertRaises(u.Problem):
+            u.generate("profile", "one", SERVER)
+        u.base_profile.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+        self.enabled.discard(u.XH)
+        u.generate("off", "", "")
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(u.ACTIVE.exists())
+        self.assertEqual(self.running, {BASE_SERVICE})
+
+    def test_interrupted_off_blocks_export_and_can_be_retried(self):
+        u.generate("install", "one", SERVER)
+        u.firewall.side_effect = [u.Problem("simulated UFW failure"), None]
+        with self.assertRaisesRegex(u.Problem, "simulated"):
+            u.generate("off", "", "")
+        self.assertTrue(u.ACTIVE.exists())
+        self.assertEqual(self.running, {BASE_SERVICE})
+        u.base_profile.reset_mock()
+        with self.assertRaises(u.Problem):
+            u.generate("profile", "one", SERVER)
+        u.base_profile.assert_not_called()
+        u.generate("off", "", "")
+        self.assertFalse(u.ACTIVE.exists())
+        self.assertEqual(self.enabled, {BASE_SERVICE})
+
+    def test_retry_after_unit_files_were_already_removed(self):
+        u.generate("install", "one", SERVER)
+        self.fail = "daemon-reload"
+        with self.assertRaisesRegex(u.Problem, "simulated"):
+            u.generate("off", "", "")
+        self.assertTrue(u.ACTIVE.exists())
+        self.assertFalse(any(u.SYSTEM.iterdir()))
+        # A real systemctl disable --now can reject an already deleted unit.
+        self.fail = "disable"
+        u.generate("off", "", "")
+        self.assertFalse(u.ACTIVE.exists())
+        self.assertEqual(self.running, {BASE_SERVICE})
+        self.assertEqual(self.enabled, {BASE_SERVICE})
+        before = self.snapshot()
+        self.assertEqual(u.generate("off", "", ""), {})
         self.assertEqual(before, self.snapshot())
 
     def test_failed_first_install_restores_original_helper_and_mode(self):

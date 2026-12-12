@@ -2,7 +2,7 @@
   «Свой VPN» — установщик для Windows.
 
   Ставит на твой сервер VLESS + REALITY (Xray), помощник vpn и защиту сервера,
-  а готовый профиль для Clash Verge кладёт на рабочий стол.
+  а готовый профиль для Clash Verge сохраняет в локальной папке пользователя.
   Второй режим — мост через российский сервер: он только пересылает зашифрованный
   трафик на зарубежный сервер, ключей у него нет, прочитать трафик он не может.
 
@@ -104,6 +104,12 @@ function Test-Ipv4([string]$s) {
   return $true
 }
 
+function Get-ProfileDir {
+  $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Svoy-VPN\Profiles\Base'
+  [void][IO.Directory]::CreateDirectory($dir)
+  return $dir
+}
+
 function Get-DesktopDir {
   $d = [Environment]::GetFolderPath('Desktop')
   if (-not $d -or -not (Test-Path $d)) { $d = Join-Path $HOME 'Desktop' }
@@ -111,10 +117,11 @@ function Get-DesktopDir {
   return $d
 }
 
-# IP сервера из профиля, который прошлый запуск положил на рабочий стол — чтобы при обновлении не искать письмо хостера
+# Сначала ищем локальный профиль. На рабочем столе его сохраняли прежние версии.
 function Get-ProfileServer {
   try {
-    $f = Join-Path (Get-DesktopDir) 'vpn-clash.yaml'
+    $f = Join-Path (Get-ProfileDir) 'vpn-clash.yaml'
+    if (-not (Test-Path -LiteralPath $f)) { $f = Join-Path (Get-DesktopDir) 'vpn-clash.yaml' }
     if (Test-Path $f) {
       $m = [regex]::Match([IO.File]::ReadAllText($f), '(?m)^\s*server:\s*([0-9.]+)\s*$')
       if ($m.Success -and (Test-Ipv4 $m.Groups[1].Value)) { return $m.Groups[1].Value }
@@ -125,7 +132,7 @@ function Get-ProfileServer {
 
 function Read-Address([string]$Prompt, [string]$Default) {
   $p = $Prompt
-  if ($Default) { $p = "$Prompt [Enter — $Default, из профиля на рабочем столе]" }
+  if ($Default) { $p = "$Prompt [Enter — $Default, из сохранённого профиля]" }
   $v = (Read-Host "  $p").Trim()
   if (-not $v -and $Default) { $v = $Default }
   return $v
@@ -412,7 +419,12 @@ if ($files.Count -eq 0) {
   Bad "Сервер не вернул профиль. Зайди на сервер (ssh root@$Server) и выполни: vpn status"
   Cleanup; Pause-End; exit 1
 }
-$desk = Get-DesktopDir
+$expectedName = if ($Mode -eq 'refresh') { "vpn-$keyName.yaml" } else { 'vpn-clash.yaml' }
+if ($files.Count -ne 1 -or $files[0].Groups['n'].Value -cne $expectedName) {
+  Cleanup
+  throw 'Сервер вернул неожиданный набор файлов. Профиль не сохранён.'
+}
+$desk = Get-ProfileDir
 $saved = @()
 foreach ($f in $files) {
   $bytes = [Convert]::FromBase64String(($f.Groups['b'].Value -replace '\s', ''))
@@ -426,7 +438,10 @@ foreach ($f in $files) {
 Cleanup   # во временной папке лежал профиль с ключом
 
 if ($Mode -eq 'refresh') {
-  Good "Помощник vpn $($info['version']) установлен. Профиль на рабочем столе: $($saved[0])"
+  Good "Помощник vpn $($info['version']) установлен. Файл профиля сохранён в $($saved[0])"
+  if (-not $env:VPN_TEST_RUNNER) {
+    try { Start-Process explorer.exe -ArgumentList "/select,`"$($saved[0])`"" } catch {}
+  }
   Say 'Импортируй файл в Clash и сделай его активным. Режим «Правила», группа PROXY.'
   Say 'Чтобы сравнить узлы, закрой Clash и открой check.cmd. Выбери этот профиль.'
   Say "На сервере можно проверить ключ командой: vpn test $keyName"

@@ -45,6 +45,8 @@ def read_vless(block):
             "network": values["network"], "tls": True, "udp": True,
             "servername": values["servername"], "client-fingerprint": "chrome",
             "reality-opts": {"public-key": values["public-key"], "short-id": values["short-id"]}}
+    if values.get("support-x25519mlkem768") == "true":
+        node["reality-opts"]["support-x25519mlkem768"] = True
     if node["network"] == "grpc":
         node["grpc-opts"] = {"grpc-service-name": values["grpc-service-name"]}
     else:
@@ -85,6 +87,9 @@ def render(template, extra, path):
     before, rest = template.split("\nproxies:\n", 1)
     entries, rest = rest.split("\nproxy-groups:\n", 1)
     _, rules = rest.split("\nrules:\n", 1)
+    # Mihomo skips MATCH,PROXY for UDP when the selected node is TCP-only.
+    # Without a final rule, unmatched packets leave through DIRECT.
+    rules = rules.rstrip("\n") + "\n  - MATCH,REJECT\n"
     records = re.findall(r"^  - name: .+?(?=^  - name: |\Z)", entries, re.M | re.S)
     regular = [read_vless(record) for record in records]
     first = next(node for node in regular if node["name"].startswith("VLESS-"))

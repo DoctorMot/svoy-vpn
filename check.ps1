@@ -229,24 +229,34 @@ function New-TestConfig($Nodes) {
     return $config | ConvertTo-Json -Depth 8 -Compress
 }
 
-function Test-WebRequest([string]$Url, [int]$Port, [string]$ExpectedIP, $TlsProbe = $null) {
+function Invoke-ProbeCurl([string[]]$Options, [string]$Url) {
+    $lines = @(& "$env:SystemRoot\System32\curl.exe" @Options $Url)
+    [pscustomobject]@{ Lines = $lines; Code = $LASTEXITCODE }
+}
+
+function Test-WebRequest([string]$Url, [int]$Port, [string]$ExpectedIP, $TlsProbe = $null, [switch]$MeasureSize) {
     # Разрешаем в отчёте только проверенные числовые поля. Тело ответа и
     # локальный порт остаются в памяти, порт нужен для поиска строки Mihomo.
     $format = '\nSV:%{http_code}:%{http_connect}:%{local_port}:%{time_connect}:%{time_appconnect}:%{time_total}'
+    if ($MeasureSize) { $format += ':%{size_download}' }
     $options = @('-q','--silent','--max-time','10','--write-out',$format)
     if ($Port) { $options += @('--proxy',"http://127.0.0.1:$Port",'--noproxy','example.invalid') }
     else { $options += @('--noproxy','*') }
-    if ($TlsProbe) {
+    if ($MeasureSize) {
+        $options += @('--max-filesize','65536','--max-redirs','0','--output','NUL')
+    } elseif ($TlsProbe) {
         # Обычный HTTPS с тем же SNI на входе REALITY, без VPN и без отключения проверки сертификата.
         $options += @('--connect-to',"::$($TlsProbe.server):$($TlsProbe.port)",'--head','--output','NUL')
     } else { $options += @('--max-filesize','512') }
-    $answer = @(& "$env:SystemRoot\System32\curl.exe" @options $Url)
-    $code = $LASTEXITCODE
+    $response = Invoke-ProbeCurl $options $Url
+    $answer = $response.Lines
+    $code = $response.Code
     $localPort = 0
     $http = '000'
     $meta = "curl=$code"
     $tls = 0
-    if ($answer.Count -and $answer[-1] -match '^SV:(\d{3}):(\d{3}):(-?\d{1,5}):(\d+\.\d+):(\d+\.\d+):(\d+\.\d+)$') {
+    $size = $null
+    if ($answer.Count -and $answer[-1] -match '^SV:(\d{3}):(\d{3}):(-?\d{1,5}):(\d+\.\d+):(\d+\.\d+):(\d+\.\d+)(?::([0-9]{1,15})(?:\.0+)?)?$') {
         $http = $Matches[1]
         $localPort = [int]$Matches[3]
         $tcp = [math]::Round([double]$Matches[4] * 1000)
@@ -254,6 +264,10 @@ function Test-WebRequest([string]$Url, [int]$Port, [string]$ExpectedIP, $TlsProb
         $total = [math]::Round([double]$Matches[6] * 1000)
         if ($Port) { $meta += " CONNECT=$($Matches[2])" }
         $meta += " HTTP=$http TCP=$tcp TLS=$tls всего=$total мс"
+        if ($MeasureSize -and $Matches[7]) {
+            $size = [long]$Matches[7]
+            $meta += " байт=$size/65536"
+        }
     }
     $result = if ($TlsProbe -and $code -and $tls -gt 0) {
         'TLS прошёл, HTTP не завершился'
@@ -271,6 +285,9 @@ function Test-WebRequest([string]$Url, [int]$Port, [string]$ExpectedIP, $TlsProb
     } elseif ($Url -like '*/generate_204') {
         if ($http -eq '204') { 'OK' } else { "HTTP-$http" }
     } elseif ($http -ne '200') { "HTTP-$http" }
+    elseif ($MeasureSize) {
+        if ($size -eq 65536) { 'OK' } else { 'неполная загрузка' }
+    }
     elseif (-not ($answer[0].Trim() -as [ipaddress])) { 'invalid-response' }
     elseif ($answer[0].Trim() -eq $ExpectedIP) { 'VPN-IP' }
     else { 'other-IP' }
@@ -326,11 +343,19 @@ function Write-Details([string]$Logs, $Requests) {
 function Invoke-Checks($Tests, [string]$Server) {
     $rounds = if ($nodes.Count -gt 2) { 2 } else { 3 }
     $urls = [ordered]@{ipify='https://api.ipify.org'; gstatic='https://www.gstatic.com/generate_204'}
+    $downloadUrl = 'https://speed.cloudflare.com/__down?bytes=65536'
+    $alreadyConnected = $false
+    if ($null -ne $Suggested) { $Suggested.Value = $null }
     foreach ($site in $urls.Keys) {
         $test = Test-WebRequest $urls[$site] 0 $Server
         Write-Result "Без прокси $site=$($test.Result) | $($test.Meta)"
-        if ($test.Result -eq 'VPN-IP') { Write-Result 'Уже виден IP сервера. Проверь, выключены ли другие VPN и TUN.' }
+        if ($site -eq 'ipify' -and $test.Result -eq 'VPN-IP') {
+            $alreadyConnected = $true
+            Write-Result 'Без тестового прокси уже виден IP сервера. Выключи TUN и другие VPN, затем повтори проверку.'
+        }
     }
+    $control = Test-WebRequest $downloadUrl 0 $Server -MeasureSize
+    Write-Result "Без прокси speed.cloudflare.com=$($control.Result) | $($control.Meta)"
     if ($nodes.Count -eq 1 -and $auto) { Write-Result 'В AUTO только один узел. Сменить маршрут внутри группы нельзя.' }
     if (@($nodes | Where-Object { $_.Quic }).Count) {
         Write-Result 'HY2 и TUIC используют QUIC по UDP. Проверяем HTTPS через туннель без пробного подключения TCP к их портам.'
@@ -369,14 +394,22 @@ function Invoke-Checks($Tests, [string]$Server) {
     }
     Write-Result ''
     Write-Result 'Итоги'
-    $working = @()
+    $full = @()
+    $shortOnly = @()
     foreach ($node in $Tests) {
         $score = $stats[$node.LocalPort]
         $transport = if ($node.Group) { '' } elseif ($node.Quic) { 'QUIC/UDP, ' } else { "TCP $($score.TCP)/$rounds, " }
         Write-Result "$($node.Label) | $($transport)ожидаемый IP $($score.ipify)/$rounds, HTTPS 204 $($score.gstatic)/$rounds."
         if ($score.ipify -eq $rounds -and $score.gstatic -eq $rounds) {
-            Write-Result '  Оба сайта ответили во всех попытках.'
-            if (-not $node.Group) { $working += $node.Label }
+            Write-Result '  Обе короткие проверки прошли во всех раундах.'
+            if ($node.Group) { continue }
+            if ($core.HasExited) { throw 'Ядро Mihomo остановилось до завершения проверки.' }
+            $label = "$(Get-Date -Format HH:mm:ss) $($node.Label) speed.cloudflare.com"
+            $probe = Test-WebRequest $downloadUrl $node.LocalPort $Server -MeasureSize
+            $requests.Add([pscustomobject]@{ Label=$label; Reply=$probe })
+            Write-Result "  $label=$($probe.Result) | $($probe.Meta)"
+            if ($probe.Result -eq 'OK') { $full += $node.Label }
+            else { $shortOnly += $node.Label }
         } elseif (($score.ipify -gt 0 -and $score.ipify -lt $rounds) -or ($score.gstatic -gt 0 -and $score.gstatic -lt $rounds)) {
             Write-Result '  Результат менялся между попытками.'
         } elseif ($score.ipify -eq 0 -and $score.gstatic -eq 0) {
@@ -388,13 +421,20 @@ function Invoke-Checks($Tests, [string]$Server) {
             Write-Result '  Проверки расходятся. Один сайт может быть недоступен или у сервера другой адрес выхода.'
         }
     }
-    if ($working.Count) {
-        if ($null -ne $Suggested) {
-            $Suggested.Value = $working | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
+    if ($shortOnly.Count) {
+        Write-Result "Только короткие проверки прошли у $($shortOnly -join ', ')."
+        Write-Result 'Если speed.cloudflare.com недоступен, по одному этому тесту нельзя судить о работе VPN.'
+    }
+    if ($full.Count) {
+        Write-Result "Все короткие проверки и загрузку 64 КиБ прошли $($full -join ', ')."
+        if (-not $alreadyConnected -and $null -ne $Suggested) {
+            $Suggested.Value = $full | Where-Object { $_ -cmatch '^(HY2|TUIC|SS|ANYTLS|XHTTP|VLESS|GRPC)-[0-9]+(-MLKEM)?$' } | Select-Object -First 1
         }
-        Write-Result "Обе проверки прошли во всех раундах у следующих узлов: $($working -join ', ')."
-    } else {
-        Write-Result 'Ни один отдельный узел не прошёл обе проверки во всех раундах.'
+    } elseif (-not $shortOnly.Count) {
+        Write-Result 'Ни один отдельный узел не прошёл обе короткие проверки во всех раундах.'
+    }
+    if ($alreadyConnected) {
+        Write-Result 'Рекомендации нет. Выключи TUN и другие VPN, затем проверь профиль ещё раз.'
     }
 }
 
@@ -505,7 +545,8 @@ $work = $null
 try {
     Write-Host 'Свой VPN. Проверка соединения с компьютера' -ForegroundColor Cyan
     if (-not $ProfilePath) { Write-Host 'Закрой Clash Verge через трей и выключи другие VPN. Выбери YAML своего сервера.' }
-    Write-Host 'Тестовые сайты: api.ipify.org, www.gstatic.com, cp.cloudflare.com. На входах REALITY также проверим обычный HTTPS с именем из профиля.'
+    Write-Host 'Для проверки нужны api.ipify.org, www.gstatic.com и cp.cloudflare.com. На входах REALITY также проверим обычный HTTPS с именем из профиля.'
+    Write-Host 'С speed.cloudflare.com загрузим 64 КиБ без прокси и по одному разу через каждый узел, прошедший короткие проверки.'
     if (-not $ProfilePath) { $ProfilePath = Select-LocalFile 'Профиль «Свой VPN»' 'Профиль Clash|*.yaml;*.yml' }
     $ProfilePath = (Resolve-Path -LiteralPath $ProfilePath).Path
     $nodes = @(Read-ProjectNodes $ProfilePath)
@@ -552,7 +593,7 @@ try {
         if (-not $ready -or $core.HasExited) { throw 'Тестовое ядро не запустилось. Проверь версию Clash Verge и исходный YAML.' }
     }
     $report = Join-Path $PSScriptRoot ("VPN-check-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
-    Write-Result "Свой VPN 2.1.0 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
+    Write-Result "Свой VPN 2.1.1 | подробный отчёт | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') | Mihomo $version | узлов: $($nodes.Count)"
     $hybrid = @($nodes | Where-Object { $_.Proxy.type -eq 'vless' -and $_.Proxy['reality-opts']['support-x25519mlkem768'] })
     if ($hybrid.Count) { Write-Result "Поддержка X25519MLKEM768 в профиле включена для узлов: $($hybrid.Label -join ', ')." }
     Write-Result 'Отдельное ядро Mihomo. Системный прокси и TUN для проверки не требуются.'

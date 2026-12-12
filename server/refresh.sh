@@ -37,6 +37,7 @@ render_profile
 tmp=$(mktemp /usr/local/bin/.vpn-XXXXXXXX)
 install -m 755 ./vpn "$tmp"
 mv -f "$tmp" "$dest"
+"$dest" protect-config >&2 || die "Проверь права на файл настроек Xray."
 if [ "${ENABLE_GRPC:-}" = 1 ]; then
   "$dest" grpc on >&2 || die "Помощник обновлён. Не удалось включить или проверить gRPC. Выполни vpn status и повтори режим 3 без включения gRPC."
   render_profile

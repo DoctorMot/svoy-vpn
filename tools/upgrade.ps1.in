@@ -83,7 +83,7 @@ function Invoke-V2 {
     Write-Host "Свой VPN $version. Устройства и профили" -ForegroundColor Cyan
     if ($Download) { $answer = '2' }
     else {
-        Write-Host '1  Обновить все устройства и проверить VPN на этом ПК'
+        Write-Host '1  Обновить сервер для всех устройств и проверить VPN на этом ПК'
         Write-Host '2  Скачать профили одного устройства по номеру'
         Write-Host '3  Проверить локальный YAML без SSH'
         Write-Host '4  Отключить дополнительные входы у всех'
@@ -113,7 +113,7 @@ function Invoke-V2 {
         Write-Host 'Выйди из Clash Verge через трей и отключи другие VPN до конца проверки.'
         Write-Host 'Дополнительные входы получат все ключи Xray, кроме отозванных в 2.1. Старые ссылки сохранятся.'
         Write-Host 'Версия 2.0 не запоминала отзыв отдельных входов. Для выборочного доступа используй пункт 6.'
-        Write-Host 'На ПК скачается только комплект clash, единственного устройства или выбранного номера.'
+        Write-Host 'На ПК скачается один комплект. Импортируй новый YAML на каждом устройстве. Для скачивания без обновления выбери пункт 2.'
     } elseif ($action -eq 'new') {
         Write-Host 'Устройство получит отдельный ключ. Во время перезапуска Xray соединения кратко прервутся.'
         $key = (Read-Host 'Имя нового устройства латиницей или Enter для автоматического имени').Trim()
@@ -150,7 +150,7 @@ function Invoke-V2 {
     } finally {
         if ($selected -and (Test-Path -LiteralPath (Join-Path $dir "$selected.yaml") -PathType Leaf)) {
             $chosen = Join-Path $dir "$selected.yaml"
-            Write-Host "Для Clash выбери $selected.yaml. Через этот вход обе проверки прошли в каждом раунде." -ForegroundColor Green
+            Write-Host "Для Clash выбери $selected.yaml. Обе короткие проверки прошли в каждом раунде, затем удалось скачать 64 КиБ." -ForegroundColor Green
         } else {
             $chosen = $all
             if ($action -eq 'sync') {
