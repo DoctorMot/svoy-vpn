@@ -82,13 +82,30 @@ def links(nodes):
     return "\n".join(result) + "\n"
 
 
-def _selection(names, selection):
-    """Resolve CLI choices to node positions in the requested fallback order."""
+def selection_tokens(selection):
+    """Normalize the SSH selection once for rendering, dependency checks and file names."""
     if isinstance(selection, str):
         selection = [selection]
     tokens = [part.strip().lower() for arg in selection or () for part in arg.split(",")]
-    if not tokens or tokens == ["all"]:
+    if tokens == ["all"]:
+        return []
+    if tokens in (["no", "awg"], ["no awg"], ["no-awg"], ["--no-awg"], ["noawg"],
+                  ["all", "no", "awg"]):
+        return ["no-awg"]
+    return tokens
+
+
+def wants_awg(selection):
+    tokens = selection_tokens(selection)
+    return not tokens or any(t in ("awg", "awg-51820", "amneziawg") for t in tokens)
+
+
+def _selection(names, tokens):
+    """Resolve CLI choices to node positions in the requested fallback order."""
+    if not tokens:
         return list(range(len(names)))
+    if "no" in tokens or "no-awg" in tokens or "--no-awg" in tokens:
+        raise ValueError("Укажи no awg отдельно от списка вариантов. Пример — vpn profile family no awg.")
     if "all" in tokens:
         raise ValueError("Укажи либо all, либо отдельные варианты подключения.")
 
@@ -133,6 +150,11 @@ def render(template, extra, path, selection=None):
     xhttp.pop("flow")
     xhttp.update(name=f"XHTTP-{XPORT}", port=XPORT, network="xhttp")
     xhttp["xhttp-opts"] = {"path": path, "mode": "stream-one"}
+    tokens = selection_tokens(selection)
+    if tokens == ["no-awg"]:
+        # Remove the node before serializing credentials, fallback groups or standalone files.
+        extra = [n for n in extra if n["type"] != "wireguard" and not n["name"].upper().startswith("AWG-")]
+        tokens = []
     additions = list(extra) + [xhttp, hybrid]
     nodes = additions + regular
     blocks = ["  - " + json.dumps(n, separators=(",", ":")) for n in additions]
@@ -141,7 +163,7 @@ def render(template, extra, path, selection=None):
     if len({n.lower() for n in names}) != len(names) or any(
             not re.fullmatch(r"[A-Za-z0-9_.-]+", n) for n in names):
         raise ValueError("Invalid node labels")
-    selected = _selection(names, selection)
+    selected = _selection(names, tokens)
     bridges = {n["server"] for n in regular if n["name"].startswith("BRIDGE-")}
 
     def profile(indexes):

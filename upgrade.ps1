@@ -8,13 +8,13 @@ param(
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $Utf8 = [Text.UTF8Encoding]::new($false,$true)
-$version = '2.2.0'
+$version = '2.2.1'
 $expected = @{
-    'vpn'='cef2f252a750423ffe7f4d34b3dcd581d97378912661ef933c499d1196a81372'
+    'vpn'='d31b0c663aca9a21d29eef73e8b9d1461e6e4275f4db5a78ef1514d4d457fb50'
     'transports.py'='2d04e11ea5361dbd6e9f187aed8609d41e61356b195c09ddcafd63abb718c284'
-    'profiles.py'='c908f493eadd91fe15fbfff406d06048a627859d5da6ec562f064b560eefcdb1'
+    'profiles.py'='5cbac149796e9eb56aa978d42320dd223a284621a888843d70c556abad3c1bc4'
     'awg.py'='3b3e6363020f72566adadc631898b9900b46c4aab5eedbeddfa04551c32b57b4'
-    'upgrade.py'='769b3c783c212252501284c26a90730696c9a37133cc39447ba69ab9956a7105'
+    'upgrade.py'='7051e39973199febb343d97121bd95398e12ee383e09558aaaf563a43d596314'
 }
 
 function Read-Bundle {

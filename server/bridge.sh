@@ -15,7 +15,7 @@
 # Весь человекочитаемый вывод идёт в stderr, в stdout — только служебная строка ===VPN-INFO …===.
 set -Eeuo pipefail
 
-VERSION=2.2.0                               # сверяется с файлом VERSION при сборке (tools/build.py)
+VERSION=2.2.1                               # сверяется с файлом VERSION при сборке (tools/build.py)
 UPSTREAM="${UPSTREAM:-}"                    # IP зарубежного сервера
 BRIDGE_PORTS="${BRIDGE_PORTS:-443 8443}"    # «443» или «443:8443» (порт моста:порт сервера), через пробел;
                                             # первый — основной, остальные — запасные (8443 — gRPC, vpn grpc on)

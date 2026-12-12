@@ -358,7 +358,7 @@ def manage_awg(action):
 
 def render(template, state, user, ip, path, peers, selection):
     nodes = transports.nodes(state, user, ip)
-    if peers:
+    if peers and profiles.wants_awg(selection):
         nodes.append(awg.node(peers, user, ip))
     try:
         return profiles.render(template, nodes, path, selection)
@@ -677,9 +677,7 @@ def generate(action, user, server, selection=None):
         updated.discard(token(keys[user]))
 
     # An explicit export of other transports need not depend on a stopped AWG service.
-    tokens = {t.strip().lower() for arg in selection or () for t in arg.split(",")}
-    needs_awg = not tokens or not tokens.isdisjoint({"awg", "awg-51820", "amneziawg", "all"})
-    peers = awg_state() if action != "profile" or needs_awg else None
+    peers = awg_state() if action != "profile" or profiles.wants_awg(selection) else None
     if peers and action == "profile" and {n: p["id"] for n, p in peers["users"].items()} != members:
         raise Problem("Состав ключей AmneziaWG изменился. Проверь vpn extra status.")
     ip = str(ipaddress.IPv4Address(server or meta.get("server", "")))
@@ -751,19 +749,29 @@ def export(files, ip, selection):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.chmod(0o700)
     labels = [k[:-5] for k in files if k.endswith(".yaml") and k != "ALL.yaml"]
-    filtered = bool(selection) and not (len(selection) == 1 and selection[0].lower().strip() == "all")
-    if filtered:
+    tokens = profiles.selection_tokens(selection)
+    local = user
+    if tokens == ["no-awg"]:
+        profile = folder / "NO-AWG.yaml"
+        if any(label.upper().startswith("AWG-") for label in labels) or '"type":"wireguard"' in files["ALL.yaml"]:
+            raise Problem("Обнаружен узел AmneziaWG. Общий профиль не сохранён.")
+        save(profile, files["ALL.yaml"])
+        local += ".no-awg"
+        tell(f"Файл без AmneziaWG. Для повторной выдачи используй vpn profile {user} no awg.")
+    elif tokens:
         digest = hashlib.sha256("\n".join(labels).encode()).hexdigest()[:16]
         profile = folder / f"selected-{digest}.yaml"
         save(profile, files["ALL.yaml"])
+        local += "." + "-".join(labels)
+        if len(local) > 105:
+            local = user + "." + digest
         tell("Выбор меняет только этот файл. Ранее выданный доступ сохраняется.")
     else:
         for name, text in files.items():
             save(folder / name, text)
         profile = folder / "ALL.yaml"
-    local = user + ("." + "-".join(labels) if filtered else "")
-    if len(local) > 105:
-        local = user + "." + digest
+    if any(label.startswith("AWG-") for label in labels):
+        tell(f"В файле есть AmneziaWG. Используй его на одном устройстве. Для группы — vpn profile {user} no awg.")
     if re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", user, re.I):
         local = "vpn." + local
     tell(f"Профиль «{user}» готов. Варианты подключения — " + ", ".join(labels))

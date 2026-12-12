@@ -60,6 +60,23 @@ class Selection(unittest.TestCase):
         self.assertNotIn(BRIDGE, default["HY2-443.yaml"])
         self.assertIn(f"IP-CIDR,{BRIDGE}/32", default[f"BRIDGE-{BRIDGE}-443.yaml"])
 
+    def test_no_awg_equals_the_original_bundle_without_the_wireguard_node(self):
+        expected = profiles.render(TEMPLATE, self.extra[:-1], "/fake-path/")
+        for selection in (["no", "awg"], ["NO", "AWG"], ["no-awg"], "--no-awg",
+                          "no awg", "noawg", ["all", "no", "awg"]):
+            with self.subTest(selection=selection):
+                self.assertFalse(profiles.wants_awg(selection))
+                actual = self.render(selection)
+                self.assertEqual(actual, expected)
+                self.assertNotIn("fake-private", str(actual))
+                self.assertNotIn("AWG-51820", str(actual))
+        self.assertTrue(profiles.wants_awg([]))
+        self.assertTrue(profiles.wants_awg(["all"]))
+        self.assertTrue(profiles.wants_awg(["h2,awg"]))
+        self.assertIn("AWG-51820.yaml", self.render([]))
+        self.extra.pop()
+        self.assertEqual(self.render(["no", "awg"]), expected)
+
     def test_h2_only_keeps_pin_and_never_leaks_other_credentials(self):
         output = self.render(["h2"])
         self.assertEqual(set(output), {"ALL.yaml", "HY2-443.yaml", "links.txt"})
@@ -109,7 +126,8 @@ class Selection(unittest.TestCase):
                 self.assertEqual("fake-private" in str(files), name == "AWG-51820")
 
     def test_invalid_or_unavailable_never_expands_to_all(self):
-        for selection in (["h2", "all"], "all,h2", ["not-a-node"], "h2,,ss", ["h2", ""], "vless-500"):
+        for selection in (["h2", "all"], "all,h2", ["not-a-node"], "h2,,ss", ["h2", ""], "vless-500",
+                          ["no"], ["no", "agw"], ["no", "awg", "awg"], ["h2", "no-awg"], "no-awg,awg"):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 self.render(selection)
         self.extra.pop()

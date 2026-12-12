@@ -7,7 +7,7 @@ set -uo pipefail
 # перезапускается), команда всё равно доработает до конца: проверка и откат не пропадут.
 trap '' HUP
 
-VPN_VERSION=2.2.0   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
+VPN_VERSION=2.2.1   # версия «Свой VPN»; сверяется с файлом VERSION при сборке (tools/build.py)
 EXTRA=/usr/local/lib/svoy-vpn-v2/upgrade.py
 CFG="${VPN_CONFIG:-/usr/local/etc/xray/config.json}"
 OUT="${VPN_OUT:-/root/vpn-keys}"
@@ -983,6 +983,8 @@ cat <<'EOF'
 Свой VPN — ключи и профили устройств
 
   vpn new mama              новый ключ, все подключённые варианты в одном YAML
+  vpn new family no awg     новый ключ, общий файл со всеми вариантами кроме AmneziaWG
+  vpn profile family no awg повторно выдать общий файл для готового ключа
   vpn new phone h2          новый ключ, выдать в файле только Hysteria 2
   vpn new papa h2 vls       новый ключ, Hysteria 2 и обычный VLESS
   vpn profile mama h2 awg   другой файл для готового ключа без перезапуска
@@ -991,6 +993,7 @@ cat <<'EOF'
 После команды скопируй строку scp в PowerShell на компьютере. YAML содержит пароли.
 Варианты: h2 vls awg tuic anytls ss xhttp mlkem grpc. Первый в списке приоритетный.
 Это выбор содержимого файла. Уже выданные профили продолжают работать.
+Для общего файла каждый раз указывай no awg. Без этого параметра вернутся все варианты.
 При добавлении нового устройства связь может ненадолго прерваться.
 
   vpn awg status        проверить AmneziaWG и зависимости

@@ -34,7 +34,7 @@ class ServerUpdate(unittest.TestCase):
         self.lib = self.root / "usr/local/lib/svoy-vpn-v2"
         self.cfg = self.root / "usr/local/etc/xray/config.json"
         self.helper = self.root / "usr/local/bin/vpn"
-        self.dist = self.root / "svoy-vpn-server-2.2.0"
+        self.dist = self.root / "svoy-vpn-server-2.2.1"
         for d in [self.src, self.lib, self.cfg.parent, self.helper.parent, self.root / "run", self.dist]:
             d.mkdir(parents=True)
         self.cfg.write_bytes(b"private synthetic keys")
@@ -46,10 +46,10 @@ class ServerUpdate(unittest.TestCase):
         path_env = patch.dict(os.environ, PATH=str(xray.parent))
         path_env.start()
         self.addCleanup(path_env.stop)
-        (self.root / "VERSION").write_bytes(b"2.2.0\r\n")
+        (self.root / "VERSION").write_bytes(b"2.2.1\r\n")
         self.helper.write_bytes(b"VPN_VERSION=2.1.2\n")
         self.helper.chmod(0o750)
-        (self.src / "vpn").write_bytes(b"VPN_VERSION=2.2.0   # example\r\n")
+        (self.src / "vpn").write_bytes(b"VPN_VERSION=2.2.1   # example\r\n")
         (self.src / "update-server.py").write_bytes((ROOT / "server/update-server.py").read_bytes())
         (self.src / "server.txt").write_bytes(b"do not include")
         for name in up.MODULES:
@@ -76,7 +76,7 @@ class ServerUpdate(unittest.TestCase):
 
     def test_update_repeat_and_secret_exclusion(self):
         self.assertEqual(self.digest, bundle.build(self.root / "other.tar.gz", self.root))
-        self.assertEqual(up.install(self.dist, self.root), ("2.1.2", "2.2.0"))
+        self.assertEqual(up.install(self.dist, self.root), ("2.1.2", "2.2.1"))
         self.assertEqual(self.cfg.read_bytes(), b"private synthetic keys")
         self.assertEqual((self.lib / "sing-box").read_bytes(), b"must never run")
         self.assertEqual(self.helper.stat().st_mode & 0o777, 0o755)
@@ -84,7 +84,7 @@ class ServerUpdate(unittest.TestCase):
             self.assertEqual((self.lib / name).read_bytes(), b"new = True\n")
             self.assertEqual((self.lib / name).stat().st_mode & 0o777, 0o644)
         before = self.snapshot()
-        self.assertEqual(up.install(self.dist, self.root), ("2.2.0", "2.2.0"))
+        self.assertEqual(up.install(self.dist, self.root), ("2.2.1", "2.2.1"))
         self.assertEqual(self.snapshot(), before)
 
     def test_tamper_and_syntax_error_before_changes(self):
@@ -96,7 +96,7 @@ class ServerUpdate(unittest.TestCase):
         with self.assertRaises(SyntaxError):
             self.pack()
         (self.src / "awg.py").write_bytes(b"pass")
-        (self.src / "vpn").write_bytes(b"VPN_VERSION=2.2.0\nif !\n")
+        (self.src / "vpn").write_bytes(b"VPN_VERSION=2.2.1\nif !\n")
         self.pack()
         with self.assertRaisesRegex(up.Problem, "синтаксис"):
             up.install(self.dist, self.root)

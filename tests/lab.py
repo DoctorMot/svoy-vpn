@@ -6,6 +6,7 @@ Requires unshare -Urn, iproute2, OpenSSL, bash, curl and PyYAML.
 All credentials are synthetic and removed when the test exits.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -31,12 +32,16 @@ USER = "lab"
 
 
 class Origin(BaseHTTPRequestHandler):
+    simultaneous = None
+
     def setup(self):
         self.request.settimeout(2)
         super().setup()
 
     def do_GET(self):
         if self.path == "/download":
+            if self.simultaneous is not None:
+                self.simultaneous.wait(timeout=7)
             body = bytes(range(256)) * 256
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -168,7 +173,43 @@ def check_udp(files, mihomo):
                   "delivered" if expected else "blocked", "PASS", flush=True)
 
 
-def bundle(work, stack, xray, sing_box, mihomo):
+def check_shared(work, mihomo, personal, family):
+    """Ten independent clients, two shared exports. No response until all ten arrive."""
+    from mihomo_lab import download, make_config, read_nodes, wait_ready
+    groups = [read_nodes(file) for file in (personal, family)]
+    labels = [node["name"] for node in groups[0]]
+    if len(labels) != 8 or [n["name"] for n in groups[1]] != labels:
+        raise RuntimeError("unexpected shared profile")
+    url = os.environ["SELFTEST_URL"]
+    ca = os.environ["CURL_CA_BUNDLE"]
+    env = {"PATH": os.environ["PATH"], "SSL_CERT_FILE": ca, "GOMAXPROCS": "2"}
+    with ExitStack() as stack:
+        clients = []
+        for index in range(10):
+            directory = work / f"shared-{index}"
+            directory.mkdir()
+            config, listeners = make_config(groups[0 if index < 4 else 1], False)
+            core = subprocess.Popen([mihomo, "-d", directory, "-f", "-"], cwd=directory, env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stack.callback(stop, core)
+            with core.stdin:
+                core.stdin.write(json.dumps(config).encode())
+            wait_ready(core, listeners)
+            clients.append(listeners)
+        time.sleep(0.5)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            for i, label in enumerate(labels):
+                Origin.simultaneous = threading.Barrier(10)
+                try:
+                    results = [pool.submit(download, url, ca, env, c[i][1]) for c in clients]
+                    if not all(task.result() for task in results):
+                        raise RuntimeError("simultaneous download failed")
+                    print(f"Shared {label}: 4 + 6 simultaneous HTTPS downloads, 64 KiB each PASS", flush=True)
+                finally:
+                    Origin.simultaneous = None
+
+
+def bundle(work, stack, xray, sing_box, mihomo, shared=False):
     sys.path.insert(0, str(HERE.parent / "server"))
     import upgrade
     import profiles
@@ -228,6 +269,7 @@ def bundle(work, stack, xray, sing_box, mihomo):
     import awg
     peers = awg.build(upgrade.ids(config)) if shutil.which("awg") else None
     targets = [(["h2"], ["HY2-443"]), (["h2", "vls"], ["HY2-443", "VLESS-443"])]
+    targets.append((["no", "awg"], [n["name"] for n in nodes]))
     if peers:
         targets += [(["awg"], ["AWG-51820"]), (["h2", "awg"], ["HY2-443", "AWG-51820"]),
                     ([], [n["name"] for n in nodes[:4]] + ["AWG-51820"] + [n["name"] for n in nodes[4:]])]
@@ -270,6 +312,12 @@ def bundle(work, stack, xray, sing_box, mihomo):
     time.sleep(2)
     if any(p.poll() is not None for p in procs):
         raise RuntimeError("service startup")
+    if shared:
+        for name, base in ((USER, template), (device, issued)):
+            choice = ["no", "awg"]
+            packet = upgrade.render(base, state, name, HOST, path, peers, choice)
+            upgrade.export(packet, HOST, choice)
+        check_shared(work, mihomo, *(upgrade.OUTPUT / ("v2-" + n) / "NO-AWG.yaml" for n in (USER, device)))
     check_udp(files, mihomo)
     print("Previous device, original profile", flush=True)
     subprocess.run([sys.executable, "-B", HERE / "mihomo_lab.py", old_profile, mihomo, "--download"],
@@ -281,6 +329,7 @@ def bundle(work, stack, xray, sing_box, mihomo):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shared", action="store_true", help="also run ten simultaneous clients")
     for name in ("xray", "sing_box", "mihomo"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -295,7 +344,7 @@ def main():
     run("ip", "addr", "add", ORIGIN + "/32", "dev", "lo")
     with tempfile.TemporaryDirectory(prefix="svoy-local-") as d, ExitStack() as stack:
         return bundle(Path(d), stack, args.xray.resolve(strict=True), args.sing_box.resolve(strict=True),
-                      args.mihomo.resolve(strict=True))
+                      args.mihomo.resolve(strict=True), args.shared)
 
 
 if __name__ == "__main__":

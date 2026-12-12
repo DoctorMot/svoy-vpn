@@ -40,6 +40,8 @@ class ServerCLI(unittest.TestCase):
         host = "192.0.2.1"  # test_helper.Helper's fixed VPN_IP
         for args, expected in [
             (["new", "mama"], ["new", "mama", host]),
+            (["new", "family", "no", "awg"], ["new", "family", host, "no", "awg"]),
+            (["profile", "me", "no", "awg"], ["profile", "me", host, "no", "awg"]),
             (["add", "mama", "h2"], ["new", "mama", host, "h2"]),
             (["profile", "mama", "h2", "vls"], ["profile", "mama", host, "h2", "vls"]),
             (["extra", "new", "phone", "h2,awg"], ["new", "phone", host, "h2,awg"]),
@@ -104,10 +106,42 @@ class Issuance(unittest.TestCase):
 
     def test_bad_choice_never_adds_a_device(self):
         before = self.env.snapshot()
-        for invalid in (["awg"], ["vls", "grpc"], ["all", "tuic"], ["h2", "typo"]):
+        for invalid in (["awg"], ["vls", "grpc"], ["all", "tuic"], ["h2", "typo"], ["no", "agw"]):
             with self.assertRaises(u.Problem):
                 u.generate("new", "mama", SERVER, invalid)
             self.assertEqual(before, self.env.snapshot())
+
+    def test_two_shared_files_survive_enabling_awg_and_a_later_full_export(self):
+        no_awg = ["no", "awg"]
+        first = u.generate("new", "me", SERVER, no_awg)
+        u.manage_awg("on")
+        with patch.object(awg, "node", side_effect=AssertionError("reading a private AWG key for export")):
+            second = u.generate("new", "family", SERVER, no_awg)
+            self.assertEqual(first, u.generate("profile", "me", SERVER, no_awg))
+        self.assertNotEqual(first["HY2-443.yaml"], second["HY2-443.yaml"])
+        self.assertNotIn("AWG-51820", str(second))
+        full = u.generate("profile", "family", SERVER)
+        peers = awg.read(u.ACTIVE / "awg.json")
+        self.assertIn("AWG-51820.yaml", full)
+        for secret in ("private", "psk"):
+            value = peers["users"]["family"][secret]
+            self.assertIn(value, full["ALL.yaml"])
+            self.assertNotIn(value, str(second))
+        self.env.running.discard(awg.SERVICE)
+        with patch.object(u, "awg_state", side_effect=AssertionError("unnecessary AWG dependency")):
+            self.assertEqual(u.generate("profile", "family", SERVER, no_awg), second)
+        for collection in (full, second):
+            collection["ALL.yaml"] = (f"# Профиль Clash Verge — ключ «family», сервер {SERVER}\n"
+                                      + collection["ALL.yaml"])
+        u.export(second, SERVER, no_awg)
+        self.assertIn("family.no-awg.yaml", str(u.tell.call_args_list))
+        u.export(full, SERVER, [])
+        folder = u.OUTPUT / "v2-family"
+        with self.assertRaises(u.Problem):
+            u.export(full, SERVER, no_awg)
+        self.assertEqual((folder / "NO-AWG.yaml").read_text(), second["ALL.yaml"])
+        self.assertEqual((folder / "ALL.yaml").read_text(), full["ALL.yaml"])
+        self.assertEqual((folder / "NO-AWG.yaml").stat().st_mode & 0o777, 0o600)
 
     def test_enable_enrol_revoke_disable(self):
         u.manage_awg("on")
